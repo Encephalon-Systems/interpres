@@ -1,0 +1,26 @@
+--  The virtual machine: runs a compiled script.
+--
+--  One value stack holds every frame's registers and operands; a frame
+--  records where its registers start, its this, its context and where
+--  to return. Property instructions keep an inline cache of the last
+--  shape they saw. Exceptions unwind to the innermost handler, across
+--  frames. Natives (the built-ins) may call back into script code.
+with Interpres.Lexer; use Interpres.Lexer;
+
+package Interpres.VM with SPARK_Mode => Off is
+
+   type Run_Status is
+     (Completed, Uncaught, Syntax_Error, Unsupported, Out_Of_Memory, Too_Deep);
+
+   --  Parse, compile and run the script S; console.log writes to standard
+   --  output. Message says what stopped it, when it did not complete.
+   procedure Run (S : Text; Status : out Run_Status; Message : out String; Last : out Natural)
+   with Pre => Message'First = 1 and then Message'Length >= 400;
+
+   --  Load, link and run the module at Path (with the modules it imports,
+   --  each once); node:x and bare specifiers are read from Lib.
+   procedure Run_Module (Path : String; Lib : String; Status : out Run_Status; Message : out String;
+                         Last : out Natural)
+   with Pre => Message'First = 1 and then Message'Length >= 400;
+
+end Interpres.VM;

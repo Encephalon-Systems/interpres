@@ -1,0 +1,38 @@
+# Interpres
+
+A JavaScript (ECMAScript 2025) engine in Ada, in code shaped for SPARK: no
+access types in the core, no exceptions, bounded arenas. Source text is
+lexed, parsed to a syntax tree, compiled to bytecode per function and run
+by one dispatch loop with shapes (hidden classes) and inline caches. It is
+an interpreter: there is no JIT.
+
+## Where it stands
+
+- **Proved:** UTF-8 decoding and encoding (Unicode tables 3-6 and 3-7).
+- **Tested against references:**
+  - The lexer is token-identical to acorn 8.19.2 on 2,235 npm files.
+    Its numeric literals match V8 on over a million values.
+  - The parser is tree-identical to acorn's ESTree, early errors
+    included, and agrees with it on 7,815 mutated files.
+  - The engine runs 19 of the 21 test files of
+    [Firmamentum](https://github.com/Encephalon-Systems/firmamentum)
+    with Node's exact results. The other two need an HTTP server and
+    child processes, which a JavaScript engine does not provide.
+- **Not yet:** a garbage collector (memory is held until exit), and
+  proofs beyond the text layer. The plan and its levels (Silver,
+  Gold, Platinum) are in [NOTES.md](NOTES.md).
+
+## Building
+
+```sh
+gprbuild -P interpres.gpr        # the library
+gprbuild -P tests/interpres_tests.gpr
+bin/run_js -m file.js            # run a module
+```
+
+`lib/` holds the host, written in JavaScript: the web APIs, Intl, and
+read-only `node:fs`, `node:path` and `node:url`.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

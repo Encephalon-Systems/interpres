@@ -1,0 +1,269 @@
+--  The engine's memory, built for speed: every kind of thing in an arena
+--  of its own, numbered from 1 (0 is none). Nothing is freed yet; a full
+--  arena sets Full, and the script stops with an error, never an overrun.
+--
+--  - A value is 16 bytes: its kind and a 64-bit payload (a double's bits,
+--    or the number of a string or an object).
+--  - A string is a run of UTF-16 code units in the unit pool. Strings never
+--    change, so they share units: a substring is a window, and appending to
+--    the newest string extends it in place (s += x in a loop is linear).
+--  - An atom is an interned string: property keys and names are atoms, so
+--    they compare as numbers.
+--  - An object's properties are slots; its shape (hidden class) says which
+--    atom is in which slot. Objects built alike share shapes, so a property
+--    instruction can cache (shape, slot).
+--  - An array's elements are dense, in the slot pool.
+--  - A context holds the variables closures capture: a parent and slots.
+with Interfaces; use Interfaces;
+with Interpres.UTF16; use Interpres.UTF16;
+
+package Interpres.Heap with SPARK_Mode is
+
+   Max_Units    : constant := 2**27;
+   Max_Strings  : constant := 2**24;
+   Atom_Buckets : constant := 2**20;
+   Max_Shapes   : constant := 2**20;
+   Shape_Links  : constant := 2**21;   --  buckets of the shape transition table
+   Max_Objects  : constant := 2**23;
+   Max_Slots    : constant := 2**26;   --  property values, array elements, context slots
+   Max_Contexts : constant := 2**23;
+
+   subtype String_Id is Natural range 0 .. Max_Strings;
+   subtype Atom is String_Id;
+   subtype Shape_Id is Natural range 0 .. Max_Shapes;
+   subtype Object_Id is Natural range 0 .. Max_Objects;
+   subtype Slot_Index is Natural range 0 .. Max_Slots;
+   subtype Context_Id is Natural range 0 .. Max_Contexts;
+
+   ------------------------------------------------------------------------
+   --  Values (6.1)
+   ------------------------------------------------------------------------
+
+   type Value_Kind is
+     (Undefined, Null_Kind, Boolean_Value, Number_Value, String_Value, Object_Value,
+      Symbol_Value,   --  P: the symbol's number (the VM's table)
+      BigInt_Value,   --  P: the integer's number (the VM's table of them)
+      Empty);   --  a hole in an array, a deleted slot, a let before its declaration
+
+   type Value is record
+      Kind : Value_Kind := Undefined;
+      P    : Unsigned_64 := 0;
+   end record;
+
+   Undefined_Value : constant Value := (Undefined, 0);
+   Null_Value      : constant Value := (Null_Kind, 0);
+   True_Value      : constant Value := (Boolean_Value, 1);
+   False_Value     : constant Value := (Boolean_Value, 0);
+   Empty_Value     : constant Value := (Empty, 0);
+
+   function Number (N : Unsigned_64) return Value is ((Number_Value, N));
+   function Bool (B : Boolean) return Value is ((Boolean_Value, (if B then 1 else 0)));
+   function Str (S : String_Id) return Value is ((String_Value, Unsigned_64 (S)));
+   function Obj (O : Object_Id) return Value is ((Object_Value, Unsigned_64 (O)));
+
+   function Sid (V : Value) return String_Id is
+     (if V.P <= Unsigned_64 (Max_Strings) then String_Id (V.P) else 0);
+   function Oid (V : Value) return Object_Id is
+     (if V.P <= Unsigned_64 (Max_Objects) then Object_Id (V.P) else 0);
+
+   ------------------------------------------------------------------------
+   --  Strings and atoms
+   ------------------------------------------------------------------------
+
+   type Unit_Pool is array (1 .. Max_Units) of Code_Unit;
+   pragma Suppress_Initialization (Unit_Pool);
+   type String_Entry is record
+      First    : Positive := 1;
+      Length   : Natural := 0;
+      Hash     : Unsigned_32 := 0;
+      Hashed   : Boolean := False;
+      Interned : Boolean := False;   --  it is the atom of its text
+   end record;
+   type String_Table is array (1 .. Max_Strings) of String_Entry;
+   pragma Suppress_Initialization (String_Table);
+   type Atom_Table is array (0 .. Atom_Buckets - 1) of String_Id;
+
+   ------------------------------------------------------------------------
+   --  Shapes
+   ------------------------------------------------------------------------
+
+   --  A shape is its parent's properties and one more: Key, in slot Slot
+   --  (numbered from 0), with these attributes. A root shape (Key 0, no
+   --  properties) stands for a prototype: every object starts at its
+   --  prototype's root, so a shape also says what the prototype is, and
+   --  one shape check covers a property found on the prototype.
+   type Shape is record
+      Parent       : Shape_Id := 0;
+      Proto        : Natural := 0;        --  the prototype (an Object_Id) every object of it has
+      Key          : Atom := 0;
+      Slot         : Natural := 0;
+      Count        : Natural := 0;        --  its properties: Slot + 1
+      Enumerable   : Boolean := True;
+      Writable     : Boolean := True;
+      Configurable : Boolean := True;
+      Accessor     : Boolean := False;    --  the slot holds an accessor pair
+   end record;
+   type Shape_Table is array (1 .. Max_Shapes) of Shape;
+   pragma Suppress_Initialization (Shape_Table);
+   type Link_Table is array (0 .. Shape_Links - 1) of Shape_Id;
+
+   ------------------------------------------------------------------------
+   --  Objects
+   ------------------------------------------------------------------------
+
+   type Object_Class is
+     (Ordinary,
+      Array_Object,       --  dense elements: Elements, Elem_Cap, Length
+      Arguments_Object,   --  as an array
+      Script_Function,    --  Code, Context, Home, This_Value (an arrow's)
+      Native_Function,    --  Native
+      Bound_Function,     --  Target, This_Value, Elements (the bound arguments)
+      Error_Object,
+      Boolean_Object, Number_Object, String_Object,   --  This_Value holds the primitive
+      Accessor_Pair,      --  a getter (Target) and a setter (Home)
+      Map_Object, Set_Object, Weak_Map_Object, Weak_Set_Object,   --  entries in Elements, a hash in Table
+      Symbol_Object,      --  This_Value holds the symbol
+      BigInt_Object,      --  This_Value holds the BigInt
+      Date_Object,        --  This_Value holds the time (a number)
+      RegExp_Object,      --  Code: the compiled pattern
+      Promise_Object,     --  Native: its state; Elements: its reactions
+      Generator_Object,   --  a suspended frame (see the VM)
+      Iterator_Object);   --  Target: what it walks; Native: the next index; Elements, Length: a for-in's keys
+
+   type Object is record
+      Class        : Object_Class := Ordinary;
+      Proto        : Object_Id := 0;
+      Shape        : Shape_Id := 0;         --  its shape (a root while it has no properties)
+      Slots        : Slot_Index := 0;       --  its first slot in the pool
+      Capacity     : Natural := 0;          --  slots reserved there
+      Elements     : Slot_Index := 0;       --  an array's first element
+      Elem_Cap     : Natural := 0;
+      Length       : Natural := 0;          --  an array's length
+      Extensible   : Boolean := True;
+      Code         : Natural := 0;          --  a script function's compiled function
+      Context      : Context_Id := 0;       --  ... and the context it closes over
+      Home         : Object_Id := 0;
+      Target       : Object_Id := 0;
+      This_Value   : Value;
+      Is_Class     : Boolean := False;
+      Is_Arrow     : Boolean := False;
+      Derived      : Boolean := False;
+      Native       : Natural := 0;
+      Frozen       : Boolean := False;          --  Object.freeze: nothing may change
+      Sealed       : Boolean := False;          --  Object.seal: nothing may be removed
+      Table        : Slot_Index := 0;           --  a Map or Set's hash (entry numbers)
+      Table_Cap    : Natural := 0;
+      Size         : Natural := 0;              --  its live entries
+      Index_Props  : Boolean := False;          --  an array with an element that is a property (attributes)
+   end record;
+   type Object_Table is array (1 .. Max_Objects) of Object;
+   pragma Suppress_Initialization (Object_Table);
+
+   type Slot_Pool is array (1 .. Max_Slots) of Value;
+   pragma Suppress_Initialization (Slot_Pool);
+
+   type Context is record
+      Parent : Context_Id := 0;
+      Slots  : Slot_Index := 0;
+      Count  : Natural := 0;
+   end record;
+   type Context_Table is array (1 .. Max_Contexts) of Context;
+   pragma Suppress_Initialization (Context_Table);
+
+   ------------------------------------------------------------------------
+   --  The heap
+   ------------------------------------------------------------------------
+
+   type Store is record
+      Units       : Unit_Pool;
+      Unit_Count  : Natural range 0 .. Max_Units := 0;
+      Strings     : String_Table;
+      Str_Count   : String_Id := 0;
+      Atoms       : Atom_Table;
+      Shapes      : Shape_Table;
+      Shape_Count : Shape_Id := 0;
+      Links       : Link_Table;
+      Objects     : Object_Table;
+      Obj_Count   : Object_Id := 0;
+      Slots       : Slot_Pool;
+      Slot_Count  : Slot_Index := 0;
+      Contexts    : Context_Table;
+      Ctx_Count   : Context_Id := 0;
+      Full        : Boolean := False;
+   end record;
+
+   --  Empty the heap (the arenas' contents are not cleared: counts only).
+   procedure Reset (H : in out Store);
+
+   function Length (H : Store; S : String_Id) return Natural is
+     (if S in 1 .. H.Str_Count then H.Strings (S).Length else 0);
+
+   function Unit (H : Store; S : String_Id; K : Positive) return Code_Unit is
+     (if S in 1 .. H.Str_Count and then K <= H.Strings (S).Length
+        and then H.Strings (S).First <= Max_Units - K + 1
+      then H.Units (H.Strings (S).First + K - 1) else 0);
+
+   procedure Make_String (H : in out Store; U : Unit_Array; S : out String_Id);
+   --  A string of UTF-8 text.
+   procedure Make_String (H : in out Store; T : String; S : out String_Id);
+   procedure Concat (H : in out Store; A, B : String_Id; S : out String_Id);
+   --  The units From .. To of A (1-based; To < From is empty).
+   procedure Substring (H : in out Store; A : String_Id; From, To : Natural; S : out String_Id);
+
+   function Same_String (H : Store; A, B : String_Id) return Boolean;
+   function Equals_Text (H : Store; A : String_Id; T : String) return Boolean;
+   function Less_String (H : Store; A, B : String_Id) return Boolean;
+   function To_UTF8 (H : Store; S : String_Id) return String;
+
+   --  The atom of S's text.
+   procedure Intern (H : in out Store; S : String_Id; A : out Atom);
+   procedure Intern (H : in out Store; T : String; A : out Atom);
+
+   --  The root shape of objects whose prototype is Proto.
+   procedure Root (H : in out Store; Proto : Object_Id; S : out Shape_Id);
+
+   --  The shape of Base plus Key (shared: the same Base, Key and
+   --  attributes give the same shape).
+   procedure Add_Key (H : in out Store; Base : Shape_Id; Key : Atom;
+                      Enumerable, Writable, Configurable, Accessor : Boolean; S : out Shape_Id);
+   --  The shape in Base's chain that adds Key (0 when none).
+   function Find_Key (H : Store; Base : Shape_Id; Key : Atom) return Shape_Id;
+
+   procedure New_Object (H : in out Store; Class : Object_Class; Proto : Object_Id; O : out Object_Id);
+   --  Give O another prototype (its properties keep their order).
+   procedure Set_Proto (H : in out Store; O : Object_Id; Proto : Object_Id);
+
+   --  O's own property Key: its slot in the pool (0 when it has none) and
+   --  the shape entry that gives its attributes.
+   procedure Find_Own (H : Store; O : Object_Id; Key : Atom; Slot : out Slot_Index; Entry_Shape : out Shape_Id);
+   --  Add O's own property Key with V (the caller knows it has none).
+   procedure Add_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
+                      Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True;
+                      Accessor : Boolean := False);
+   --  Add or replace O's own data property Key.
+   procedure Put_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
+                      Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True);
+
+   --  Change the attributes of O's own property Key (its shape is rebuilt).
+   procedure Set_Attributes (H : in out Store; O : Object_Id; Key : Atom;
+                             Enumerable, Writable, Configurable, Accessor : Boolean);
+
+   --  O's own properties reordered by their keys' code units (a module
+   --  namespace's order, 10.4.6.11); each keeps its value and attributes.
+   procedure Sort_Keys (H : in out Store; O : Object_Id);
+
+   --  Every own property of O made non-configurable, and (Freeze) every
+   --  data property read-only.
+   procedure Lock (H : in out Store; O : Object_Id; Freeze : Boolean);
+
+   --  N fresh slots (0 when the pool is full).
+   procedure Reserve_Slots (H : in out Store; N : Natural; First : out Slot_Index);
+
+   --  An array's element K (0-based): Empty past its length or in a hole.
+   function Element (H : Store; O : Object_Id; K : Natural) return Value;
+   procedure Set_Element (H : in out Store; O : Object_Id; K : Natural; V : Value);
+   procedure Set_Length (H : in out Store; O : Object_Id; L : Natural);
+
+   procedure New_Context (H : in out Store; Parent : Context_Id; Count : Natural; C : out Context_Id);
+
+end Interpres.Heap;
