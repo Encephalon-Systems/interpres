@@ -4,7 +4,8 @@ A JavaScript (ECMAScript 2025) engine in Ada, in code shaped for SPARK: no
 access types in the core, no exceptions, bounded arenas. Source text is
 lexed, parsed to a syntax tree, compiled to bytecode per function and run
 by one dispatch loop with shapes (hidden classes) and inline caches. It is
-an interpreter: there is no JIT.
+an interpreter, with an optional JIT for x86-64 (a prototype, off unless
+`INTERPRES_JIT=1`).
 
 ## Where it stands
 
@@ -28,6 +29,7 @@ an interpreter: there is no JIT.
 gprbuild -P interpres.gpr        # the library
 gprbuild -P tests/interpres_tests.gpr
 bin/run_js -m file.js            # run a module
+INTERPRES_JIT=1 bin/run_js file.js   # with the JIT (x86-64 Linux)
 ```
 
 `lib/` holds the host, written in JavaScript: the web APIs, Intl, and

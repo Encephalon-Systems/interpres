@@ -940,7 +940,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       end if;
       Pg.Code_Count := Pg.Code_Count + 1;
       Pg.Code (Pg.Code_Count) := (Code => Code, A => A, B => B, C => C,
-                                  Pos => (if N in 1 .. Tr.Count then Tr.Nodes (N).First else 0));
+                                  Pos => (if N in 1 .. Tr.Count then Tr.Nodes (N).First else 0), others => <>);
    end Emit;
 
    function Here return Natural is (Pg.Code_Count + 1);

@@ -4624,7 +4624,31 @@ package body Interpres.VM is
       end case;
    end Step;
 
-   procedure Execute (Entry_Fr : Natural; Floor0 : Integer := -1) is
+   ------------------------------------------------------------------------
+   --  Compiled code (off unless INTERPRES_JIT is 1)
+   ------------------------------------------------------------------------
+
+   --  Hot functions are compiled to machine code, which shares the stack,
+   --  the frames and the caches with the loop below. The loop enters it at
+   --  an instruction marked Has_Native and gets back the instruction to go
+   --  on with.
+   package Jit is
+      On : Boolean := False;
+      procedure Start;                   --  the engine's tables are made
+      procedure Warm (F : Natural);      --  F was called, or a loop of it turned
+      --  Run the code at PC (marked) until it leaves: PC, Sp, Base, and the
+      --  VM's Fr and Ctx are then as the loop has them before PC.
+      procedure Run (PC, Sp, Base : in out Natural; Entry_Fr : Natural);
+   end Jit;
+   package body Jit is separate;
+
+   --  The loop is made twice, so that without the JIT it has none of the
+   --  JIT's tests.
+   generic
+      Jit_On : Boolean;
+   procedure Execute_Loop (Entry_Fr : Natural; Floor0 : Integer);
+
+   procedure Execute_Loop (Entry_Fr : Natural; Floor0 : Integer) is
       --  Copied for the loop: they do not change while it runs.
       H      : constant Store_Access := VM.H;
       Caches : constant Cache_Access := VM.Caches;
@@ -4733,6 +4757,11 @@ package body Interpres.VM is
       end Compare;
    begin
       loop
+         if Jit_On and then Code (L_PC).Has_Native then
+            Jit.Run (L_PC, L_Sp, L_Base, Entry_Fr);
+         end if;
+         --  The instruction the code left at is done here, so each turn of
+         --  this loop goes forward.
          declare
             I : Instruction renames Code (L_PC);
          begin
@@ -4962,6 +4991,9 @@ package body Interpres.VM is
                when To_Numeric =>
                   Slow := Stack (L_Sp).Kind /= Number_Value;
                when Jump =>
+                  if Jit_On and then I.A < L_PC then
+                     Jit.Warm (Frames (Fr).Func);
+                  end if;
                   L_PC := I.A;
                when Jump_If_False =>
                   L_Sp := L_Sp - 1;
@@ -4971,6 +5003,9 @@ package body Interpres.VM is
                when Jump_If_True =>
                   L_Sp := L_Sp - 1;
                   if Truth (Stack (L_Sp + 1)) then
+                     if Jit_On and then I.A < L_PC then
+                        Jit.Warm (Frames (Fr).Func);
+                     end if;
                      L_PC := I.A;
                   end if;
                when Jump_If_False_Keep | Jump_If_True_Keep =>
@@ -5247,6 +5282,9 @@ package body Interpres.VM is
                                  L_Sp := B + Info.Registers - 1;
                                  L_PC := Info.First;
                                  Slow := False;
+                                 if Jit_On then
+                                    Jit.Warm (X.Code);
+                                 end if;
                               end if;
                            end if;
                         end;
@@ -5282,9 +5320,24 @@ package body Interpres.VM is
                L_PC := PC;
                L_Sp := Sp;
                L_Base := Base;
+               if Jit_On and then L_PC = Pg.Funcs (Frames (Fr).Func).First then
+                  Jit.Warm (Frames (Fr).Func);      --  a constructor, say
+               end if;
             end if;
          end;
       end loop;
+   end Execute_Loop;
+
+   procedure Execute_Plain is new Execute_Loop (Jit_On => False);
+   procedure Execute_Jit is new Execute_Loop (Jit_On => True);
+
+   procedure Execute (Entry_Fr : Natural; Floor0 : Integer := -1) is
+   begin
+      if Jit.On then
+         Execute_Jit (Entry_Fr, Floor0);
+      else
+         Execute_Plain (Entry_Fr, Floor0);
+      end if;
    end Execute;
 
    ------------------------------------------------------------------------
@@ -5703,6 +5756,7 @@ package body Interpres.VM is
       Small_Strings := [others => 0];
       Unit_Strings := [others => 0];
       Install_Globals;
+      Jit.Start;
    end Start_Engine;
 
    --  Parse and compile S (appending to the program); Main is its code.

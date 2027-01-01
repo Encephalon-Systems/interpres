@@ -128,6 +128,7 @@ package Interpres.Bytecode with SPARK_Mode is
 
    type Instruction is record
       Code : Op := Nop;
+      Has_Native : Boolean := False;     --  the JIT's code can be entered here
       A    : Integer := 0;
       B    : Integer := 0;
       C    : Natural := 0;     --  a cache slot, or a third operand

@@ -157,6 +157,61 @@ The changed units have NOT been through gnatprove since (it was not
 available); they pass the contracts build. That build runs out of stack on
 acorn parsing itself, as it did before.
 
+### The JIT (a prototype, 2027-01-01)
+
+Off unless `INTERPRES_JIT` is `1`; `stress` compiles everything at its first
+call or loop turn, for the tests. x86-64 Linux only. `Interpres.X86` writes
+the instructions, `VM.Jit` (src/interpres-vm-jit.adb) decides which.
+
+- A function is compiled after 400 calls and loop turns, each bytecode
+  instruction to its own machine code. Within a block, operands and numbers
+  stay in registers and a kind is tested once.
+- The code never calls anything. An instruction first tests what its quick
+  way needs and writes only when all tests have passed; else the state goes
+  back as the interpreter has it before the instruction, the interpreter
+  does it, and the code is entered again at the next entry (a jump's target,
+  or after a call or an instruction with no quick way). So an instruction
+  not handled is slow, not wrong, and try, generators and await need nothing.
+- It shares the stack, frames, contexts and inline caches with the
+  interpreter. Calls between compiled functions stay in the code.
+- A place that leaves 300 times has its function compiled again, with what
+  its cache says by then; at 600 it is left to the interpreter.
+- The code's memory is writable or executable, never both at once.
+- `Execute_Loop` is a generic made twice: without the JIT the loop has none
+  of its tests, and runs as fast as before.
+
+Milliseconds, best of seven: off, on, and `node --jitless` (best of five).
+
+| Script | Off | On | jitless |
+|---|---|---|---|
+| acorn parsing itself | 826 | 607 | 415 |
+| arrays | 509 | 334 | 367 |
+| closures | 153 | 68 | 132 |
+| fib | 162 | 47 | 153 |
+| JSON | 314 | 316 | 109 |
+| loop | 316 | 57 | 251 |
+| matrix product | 144 | 44 | 138 |
+| polymorphic calls | 157 | 144 | 92 |
+| properties | 207 | 189 | 117 |
+| strings | 106 | 85 | 92 |
+| Firmamentum `ui` | 436 | 365 | 315 |
+
+Tested: `tests/jit.js` against Node, off, on and under stress; the
+Firmamentum files and the benchmarks give the same output in all three; and
+3,000 random programs under stress match the interpreter. None of it is
+proved: a fault in the code could write anywhere.
+
+Next, by what leaves the code most: new objects and arrays, natives
+(`charCodeAt`, `Math`), constructors, and caches of more than one shape.
+A garbage collector would have to find the values in compiled frames: they
+are all in `Stack` whenever the code has left.
+
+Found by the random programs, in the interpreter too, and not fixed: a
+primitive `this` is not made an object in sloppy code; a `let` read in its
+own initialiser, or in a `switch` that skipped it, is not an error;
+`2 ** 89` prints one digit too many, `2 ** -1074` is 0; and JSON.stringify
+gives null for a read-only array element.
+
 ### Deleted properties
 
 `Heap.Delete_Own` empties the slot, and drops the key from the shape when it
