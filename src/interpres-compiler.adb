@@ -1884,7 +1884,19 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                   Mid : constant Natural := Nd (X.A).Last + 1;
                   I   : Natural := Mid;
                begin
-                  while I < Nd (X.B).First and then Src (I) in 9 | 10 | 13 | 32 loop
+                  --  Past spaces, comments and the left side's parentheses.
+                  while I < Nd (X.B).First and then Src (I) /= Character'Pos ('i') loop
+                     if Src (I) = Character'Pos ('/') and then Src (I + 1) = Character'Pos ('*') then
+                        I := I + 2;
+                        while Src (I) /= Character'Pos ('*') or else Src (I + 1) /= Character'Pos ('/') loop
+                           I := I + 1;
+                        end loop;
+                        I := I + 1;
+                     elsif Src (I) = Character'Pos ('/') then
+                        while Src (I) not in 10 | 13 loop
+                           I := I + 1;
+                        end loop;
+                     end if;
                      I := I + 1;
                   end loop;
                   if I + 1 <= Src'Last and then Src (I) = Character'Pos ('i') and then Src (I + 1) = Character'Pos ('n')

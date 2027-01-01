@@ -63,3 +63,5 @@ t('json bigint', () => { BigInt.prototype.toJSON = function () { return `${this}
 t('json gap', () => JSON.stringify({ a: [1, { b: 2 }], c: {} }, ['a', 'b', 'c'], '--')); t('json circular', () => { const a = {}; a.a = a; return JSON.stringify(a); });
 t('join read-only', () => { const a = Object.freeze([1, 2]); const b = Object.defineProperty([1, 2, 3], 1, { get: () => 'g' }); return [a.join(), b.join(), b.slice(1), b.map((x) => x), b.indexOf('g')]; });
 t('text to number', () => ['0b', '0x', '0O', '0b1', '0b2', '0x1f', '0xg', '1e', '1e+', '.', '.5', '5.', '+.5', '-', '+0x1', '010', '0x1.5', ' 1 ', '1 2', '1e1000', '-0', '0b1e1', 'e5', '00', '0e0'].map((s) => String(Number(s)) + (Object.is(Number(s), -0) ? '-' : '')));
+t('in', () => { const o = { a1: 1 }; return [('a' + 1) in o, (('b')) in (o), 'a1' /* instanceof */ in o, 'x' // in
+  in o, (o) instanceof Object, (o) /* in */ instanceof (Array)]; });
