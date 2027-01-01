@@ -655,6 +655,12 @@ package body Interpres.VM is
       end if;
    end Function_Special;
 
+   --  Key is O's name or length, still the lazily made one: read-only.
+   function Is_Fixed (O : Object_Id; Key : Atom) return Boolean is
+     (H.Objects (O).Class in Script_Function | Native_Function | Bound_Function
+      and then ((Key = A_Name and then not H.Objects (O).No_Name)
+                or else (Key = A_Length and then not H.Objects (O).No_Length)));
+
    --  The own property Key of O, without the prototype chain.
    procedure Get_Own (O : Object_Id; Key : Atom; This : Value; R : out Value; Found : out Boolean) is
       Slot : Slot_Index;
@@ -888,12 +894,20 @@ package body Interpres.VM is
          end if;
          return;
       end if;
-      --  Not its own: a setter or a read-only property up the chain.
+      --  Not in a slot: a function's own name or length, or a setter or a
+      --  read-only property up the chain.
       declare
-         P : Object_Id := H.Objects (O).Proto;
+         P : Object_Id := O;
       begin
          while P /= 0 loop
             Find_Own (H.all, P, Key, Slot, E);
+            if Slot = 0 and then Is_Fixed (P, Key) then
+               if Strict then
+                  Throw_Type ("Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
+                     & Object_Label (O) & "'");
+               end if;
+               return;
+            end if;
             if Slot /= 0 and then H.Slots (Slot).Kind /= Empty then
                if H.Shapes (E).Accessor then
                   declare
