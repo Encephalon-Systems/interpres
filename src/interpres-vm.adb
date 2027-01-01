@@ -5974,6 +5974,7 @@ package body Interpres.VM is
    begin
       Status := Completed;
       Main := 0;
+      Last := 0;
       Interpres.Parser.Parse (S, T.all, Root, PR,
                               (if Module then Interpres.Parser.Module else Interpres.Parser.Script));
       if PR.Status /= Interpres.Parser.Ok then
@@ -6417,5 +6418,69 @@ package body Interpres.VM is
       end if;
       Finish;
    end Run_Module;
+
+   procedure Run_Test (Prelude : Text; Path : String; Module, Strict : Boolean; Status : out Run_Status;
+                       Message : out String; Last : out Natural)
+   is
+      Main : Natural;
+      Here : aliased Unsigned_64;
+
+      procedure Run_Script (S : Text) is
+         First_Code : constant Natural := Pg.Code_Count + 1;
+         M          : Natural;
+      begin
+         Load (S, False, Main, Status, Message, Last);
+         if Status = Completed then
+            --  import () looks beside the script. Not the file's own name:
+            --  a test may import itself, as a module.
+            M := Add_Module (Resolve_Path (Path & "/../(script)", 0));
+            for K in First_Code .. Pg.Code_Count loop
+               if Pg.Code (K).Code = Dynamic_Import then
+                  Pg.Code (K).B := M;
+               end if;
+            end loop;
+            Run_Main (Main, Obj (Global));
+            Report (Status, Message, Last);
+         end if;
+      end Run_Script;
+
+      Use_Strict : constant String := """use strict"";" & Character'Val (10);
+      Directive  : Text (1 .. Use_Strict'Length);
+   begin
+      Native_Stack := Here'Address;
+      Message := [others => ' '];
+      Last := 0;
+      Start_Engine;
+      Run_Script (Prelude);
+      if Status /= Completed then
+         Message := "harness: " & Message (1 .. Message'Last - 9);
+         Last := Natural'Min (Last + 9, Message'Last);
+         return;
+      end if;
+      if Module then
+         Mod_Message := [others => ' '];
+         Mod_Last := 0;
+         Mod_Status := Completed;
+         Lib_Dir := new String'("");
+         Evaluate (Add_Module (Resolve_Path (Path, 0)));
+         Status := Mod_Status;
+         Last := Natural'Min (Mod_Last, Message'Length);
+         Message (1 .. Last) := Mod_Message (1 .. Last);
+      else
+         for K in Directive'Range loop
+            Directive (K) := Character'Pos (Use_Strict (K));
+         end loop;
+         declare
+            File : constant Text_Access := Read_File (Path);
+         begin
+            Run_Script ((if Strict then Directive & File.all else File.all));
+         end;
+      end if;
+      if Status = Completed then
+         Run_Event_Loop;
+         Report (Status, Message, Last);
+         Report_Unhandled (Status, Message, Last);
+      end if;
+   end Run_Test;
 
 end Interpres.VM;

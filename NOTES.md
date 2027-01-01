@@ -310,6 +310,13 @@ which names the table: nothing is collected inside one.
 The heap is fixed tables touched only as used (an empty script: about
 16 MB).
 
+### test262 (2027-01-01)
+
+50.5% of the standard tests pass: `tests/test262.md` has the numbers, why the
+rest fail and the crashes; `tests/test262.mjs` runs it through `run_js -t`
+(`VM.Run_Test`: the harness as a script of its own, then the test). A
+top-level `let`, `const` or `class` of one script is not seen by the next.
+
 ### Known gaps
 
 `toFixed` with

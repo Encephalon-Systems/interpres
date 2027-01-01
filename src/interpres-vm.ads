@@ -23,4 +23,11 @@ package Interpres.VM with SPARK_Mode => Off is
                          Last : out Natural)
    with Pre => Message'First = 1 and then Message'Length >= 400;
 
+   --  For test262: run the script Prelude (its harness), then, in the same
+   --  engine, the file at Path: a module, or a script (Strict: as if it
+   --  began with "use strict").
+   procedure Run_Test (Prelude : Text; Path : String; Module, Strict : Boolean; Status : out Run_Status;
+                       Message : out String; Last : out Natural)
+   with Pre => Message'First = 1 and then Message'Length >= 400;
+
 end Interpres.VM;
