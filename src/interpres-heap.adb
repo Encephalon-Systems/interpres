@@ -742,6 +742,10 @@ package body Interpres.Heap with SPARK_Mode is
          Find_Key (H, H.Objects (O).Shape, Key, Entry_Shape);
          if Entry_Shape /= 0 then
             Slot := H.Objects (O).Slots + H.Shapes (Entry_Shape).Slot;
+            if H.Slots (Slot).Kind = Empty then   --  deleted
+               Slot := 0;
+               Entry_Shape := 0;
+            end if;
          end if;
       end if;
    end Find_Own;
@@ -761,6 +765,70 @@ package body Interpres.Heap with SPARK_Mode is
       H.Slot_Count := H.Slot_Count + N;
    end Reserve;
 
+   procedure Delete_Own (H : in out Store; O : Object_Id; Key : Atom) is
+      Slot : Slot_Index;
+      E    : Shape_Id;
+   begin
+      Find_Own (H, O, Key, Slot, E);
+      if Slot = 0 then
+         return;
+      end if;
+      Touch (H, O);
+      H.Slots (Slot) := Empty_Value;
+      --  The last properties leave the shape; one in the middle stays in it
+      --  with an Empty slot (other slots keep their places).
+      E := H.Objects (O).Shape;
+      while H.Shapes (E).Key /= 0 and then H.Slots (H.Objects (O).Slots + H.Shapes (E).Slot).Kind = Empty loop
+         E := H.Shapes (E).Parent;
+      end loop;
+      H.Objects (O).Shape := E;
+   end Delete_Own;
+
+   --  O's shape and slots without its deleted properties.
+   procedure Compact (H : in out Store; O : Object_Id) is
+      N     : constant Natural := H.Shapes (H.Objects (O).Shape).Count;
+      First : constant Slot_Index := H.Objects (O).Slots;
+      Keys  : array (1 .. N) of Shape_Id;
+      S     : Shape_Id := H.Objects (O).Shape;
+      New_S : Shape_Id;
+      Used  : Natural := 0;
+   begin
+      for K in reverse 1 .. N loop
+         Keys (K) := S;
+         S := H.Shapes (S).Parent;
+      end loop;
+      Root (H, H.Objects (O).Proto, New_S);
+      for K of Keys loop
+         if H.Slots (First + H.Shapes (K).Slot).Kind /= Empty then
+            declare
+               E : constant Shape := H.Shapes (K);
+            begin
+               Add_Key (H, New_S, E.Key, E.Enumerable, E.Writable, E.Configurable, E.Accessor, New_S);
+               if New_S = 0 then
+                  return;
+               end if;
+            end;
+         end if;
+      end loop;
+      for K in 0 .. N - 1 loop
+         if H.Slots (First + K).Kind /= Empty then
+            H.Slots (First + Used) := H.Slots (First + K);
+            Used := Used + 1;
+         end if;
+      end loop;
+      Touch (H, O);
+      H.Objects (O).Shape := New_S;
+   end Compact;
+
+   --  Key is an integer (of at most 9 digits): such keys are listed in their
+   --  own order, not in the order they were added.
+   function Is_Integer_Key (H : Store; Key : Atom) return Boolean is
+      L : constant Natural := Length (H, Key);
+   begin
+      return L in 1 .. 9 and then (L = 1 or else Unit (H, Key, 1) /= Character'Pos ('0'))
+        and then (for all K in 1 .. L => Unit (H, Key, K) in Character'Pos ('0') .. Character'Pos ('9'));
+   end Is_Integer_Key;
+
    procedure Add_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True;
                       Accessor : Boolean := False) is
@@ -776,6 +844,33 @@ package body Interpres.Heap with SPARK_Mode is
             Root (H, H.Objects (O).Proto, R);
             H.Objects (O).Shape := R;
          end;
+      end if;
+      if H.Shapes (H.Objects (O).Shape).Count > 0 then
+         --  A deleted integer key comes back where it was: no order to keep.
+         Find_Key (H, H.Objects (O).Shape, Key, S);
+         if S /= 0 and then H.Shapes (S).Enumerable = Enumerable and then H.Shapes (S).Writable = Writable
+           and then H.Shapes (S).Configurable = Configurable and then H.Shapes (S).Accessor = Accessor
+           and then H.Slots (H.Objects (O).Slots + H.Shapes (S).Slot).Kind = Empty
+           and then Is_Integer_Key (H, Key)
+         then
+            Touch (H, O);
+            H.Slots (H.Objects (O).Slots + H.Shapes (S).Slot) := V;
+            return;
+         end if;
+         --  Full, and half of it deleted: make room before growing.
+         if H.Shapes (H.Objects (O).Shape).Count = H.Objects (O).Capacity then
+            declare
+               First : constant Slot_Index := H.Objects (O).Slots;
+               Gone  : Natural := 0;
+            begin
+               for K in First .. First + H.Objects (O).Capacity - 1 loop
+                  Gone := Gone + Boolean'Pos (H.Slots (K).Kind = Empty);
+               end loop;
+               if 2 * Gone >= H.Objects (O).Capacity then
+                  Compact (H, O);
+               end if;
+            end;
+         end if;
       end if;
       Add_Key (H, H.Objects (O).Shape, Key, Enumerable, Writable, Configurable, Accessor, S);
       if S /= 0 then

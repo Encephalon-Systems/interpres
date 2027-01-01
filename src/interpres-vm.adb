@@ -1651,7 +1651,9 @@ package body Interpres.VM is
             N     : Natural := 0;
          begin
             for J in 1 .. Count loop
-               if Index (J) >= 0 then
+               if Index (J) >= 0
+                 and then H.Slots (H.Objects (O).Slots + H.Shapes (Keys (J)).Slot).Kind /= Empty
+               then
                   N := N + 1;
                   Ints (N) := J;
                   for M in reverse 2 .. N loop
@@ -3064,6 +3066,15 @@ package body Interpres.VM is
       return 0;
    end Binding_Slot;
 
+   --  Objects of shape S have no property Key. (One with a deleted Key has
+   --  none either, but another object of its shape may.)
+   function Lacks (S : Shape_Id; Key : Atom) return Boolean is
+      E : Shape_Id;
+   begin
+      Find_Key (H.all, S, Key, E);
+      return E = 0;
+   end Lacks;
+
    --  V's property Key the general way, remembered in Cc when it is plain
    --  data: V's own, or along its prototype chain.
    procedure Get_Caching (V : Value; Key : Atom; Cc : in out Cache; R : out Value) is
@@ -3116,7 +3127,7 @@ package body Interpres.VM is
                   end if;
                end;
             end if;
-         elsif not Is_Special (O, Key) then
+         elsif not Is_Special (O, Key) and then Lacks (X.Shape, Key) then
             --  A function's length, name and prototype are not cached even on
             --  an object that is none: one may have the same shape.
             P := (if Key = A_Length or else Key = A_Name or else Key = A_Prototype
@@ -3164,6 +3175,7 @@ package body Interpres.VM is
               and then H.Shapes (X.Shape).Parent = Old and then H.Shapes (X.Shape).Key = Key
               and then H.Shapes (X.Shape).Enumerable and then H.Shapes (X.Shape).Writable
               and then H.Shapes (X.Shape).Configurable and then not H.Shapes (X.Shape).Accessor
+              and then Lacks (Old, Key)
             then
                P := X.Proto;
                while P /= 0 loop
@@ -3344,8 +3356,6 @@ package body Interpres.VM is
                Find_Own (H.all, Global, I.A, Slot, E);
                if Slot = 0 then
                   Add_Own (H.all, Global, I.A, Undefined_Value, Configurable => False);
-               elsif H.Slots (Slot).Kind = Empty then
-                  H.Slots (Slot) := Undefined_Value;
                end if;
             end;
          when Push_Context =>
@@ -3556,6 +3566,7 @@ package body Interpres.VM is
             begin
                Put (O, I.A, Stack (Sp), Enumerable => I.B /= 1);
                if I.C /= 0 and then H.Objects (O).Shape /= Old and then H.Shapes (H.Objects (O).Shape).Parent = Old
+                 and then Lacks (Old, I.A)
                then
                   Caches (I.C).Add_Shape := Old;
                   Caches (I.C).Next := H.Objects (O).Shape;
@@ -3711,7 +3722,9 @@ package body Interpres.VM is
                         if I.B = 1 then
                            Throw_Type ("Cannot delete property '" & Atom_Text (Key) & "' of [object Array]");
                         end if;
-                     elsif H.Objects (O).Class in Array_Object | Arguments_Object and then Idx >= 0 then
+                     elsif H.Objects (O).Class in Array_Object | Arguments_Object and then Idx >= 0
+                       and then not Has_Own_Named (O, Key)   --  an element with attributes: below
+                     then
                         if Idx < Long_Long_Integer (H.Objects (O).Length) then
                            Set_Element (H.all, O, Natural (Idx), Empty_Value);
                         end if;
@@ -3719,7 +3732,7 @@ package body Interpres.VM is
                         Find_Own (H.all, O, Key, Slot, E);
                         if Slot /= 0 and then H.Slots (Slot).Kind /= Empty then
                            if H.Shapes (E).Configurable then
-                              H.Slots (Slot) := Empty_Value;
+                              Delete_Own (H.all, O, Key);
                            else
                               R := False;
                               if I.B = 1 then
@@ -4961,7 +4974,7 @@ package body Interpres.VM is
                            X  : Object renames H.Objects (Oid (T));
                            Cc : Cache renames Caches (I.C);
                         begin
-                           if Cc.Shape = X.Shape then
+                           if Cc.Shape = X.Shape and then H.Slots (X.Slots + Cc.Slot).Kind /= Empty then
                               Copy (H.Slots (X.Slots + Cc.Slot), Stack (L_Sp));
                               Slow := False;
                            elsif Cc.Add_Shape = X.Shape and then Cc.Epoch = H.Proto_Epoch
@@ -5249,7 +5262,7 @@ package body Interpres.VM is
          return;
       end if;
       if H.Objects (O).Class in Array_Object | Arguments_Object and then Index_Of_String (Key) >= 0
-        and then (Slot = 0 or else H.Slots (Slot).Kind = Empty)
+        and then Slot = 0
       then
          --  An element. One with every attribute true stays an element; any
          --  other becomes a property of its own, its element a hole.
@@ -5293,18 +5306,13 @@ package body Interpres.VM is
                   Set_Element (H.all, O, I, Empty_Value);
                end if;
                H.Objects (O).Index_Props := True;
-               if Slot /= 0 then
-                  H.Slots (Slot) := Val;
-                  Set_Attributes (H.all, O, Key, New_E, New_W, New_C, Acc);
-               else
-                  Add_Own (H.all, O, Key, Val, Enumerable => New_E, Writable => New_W, Configurable => New_C,
-                           Accessor => Acc);
-               end if;
+               Add_Own (H.all, O, Key, Val, Enumerable => New_E, Writable => New_W, Configurable => New_C,
+                        Accessor => Acc);
             end;
          end;
          return;
       end if;
-      if Slot = 0 or else H.Slots (Slot).Kind = Empty then
+      if Slot = 0 then
          if not H.Objects (O).Extensible then
             Fail ("Cannot define property " & Atom_Text (Key) & ", object is not extensible");
             return;
@@ -5323,13 +5331,8 @@ package body Interpres.VM is
                   Val := Obj (Pair);
                end;
             end if;
-            if Slot /= 0 then
-               H.Slots (Slot) := Val;
-               Set_Attributes (H.all, O, Key, To_Boolean (En), To_Boolean (W), To_Boolean (C), Acc);
-            else
-               Add_Own (H.all, O, Key, Val, Enumerable => To_Boolean (En), Writable => To_Boolean (W),
-                        Configurable => To_Boolean (C), Accessor => Acc);
-            end if;
+            Add_Own (H.all, O, Key, Val, Enumerable => To_Boolean (En), Writable => To_Boolean (W),
+                     Configurable => To_Boolean (C), Accessor => Acc);
          end;
          return;
       end if;

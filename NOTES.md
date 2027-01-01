@@ -157,6 +157,15 @@ The changed units have NOT been through gnatprove since (it was not
 available); they pass the contracts build. That build runs out of stack on
 acorn parsing itself, as it did before.
 
+### Deleted properties
+
+`Heap.Delete_Own` empties the slot, and drops the key from the shape when it
+was the last. A key deleted from the middle stays in the shape, so a caller
+that caches "no such key" must ask the shape (`VM.Lacks`), not the object.
+Added again, the key is a new last property with its own attributes; an
+object that is full and half deleted is compacted before it grows.
+`tests/delete.js` must print the same under node and `run_js`.
+
 ## Firmamentum runs on it (2027-01-01)
 
 "When finished, test Firmamentum." Each of Firmamentum's test files is run
@@ -205,8 +214,8 @@ tables).
 
 ### Known gaps
 
-A property deleted and then assigned keeps its old attributes: after
-`delete o.x` of a getter, `o.x = 5` leaves `o.x` undefined. `toFixed` with
+A deleted `name`, `length` or `prototype` of a function comes back, and
+`for-in` still visits a key deleted during the loop. `toFixed` with
 many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
 the engine with STORAGE_ERROR. `**` can differ from V8 in the last
 digit. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not

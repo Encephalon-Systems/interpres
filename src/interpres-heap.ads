@@ -258,13 +258,17 @@ package Interpres.Heap with SPARK_Mode is
    procedure Set_Proto (H : in out Store; O : Object_Id; Proto : Object_Id);
 
    --  O's own property Key: its slot in the pool (0 when it has none) and
-   --  the shape entry that gives its attributes.
+   --  the shape entry that gives its attributes. One deleted is not there,
+   --  though O's shape may still have the key (its slot is then Empty).
    procedure Find_Own (H : in out Store; O : Object_Id; Key : Atom; Slot : out Slot_Index;
                        Entry_Shape : out Shape_Id);
    --  Add O's own property Key with V (the caller knows it has none).
    procedure Add_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True;
                       Accessor : Boolean := False);
+   --  Take away O's own property Key: added again it is a new property, the
+   --  last in order and with its own attributes.
+   procedure Delete_Own (H : in out Store; O : Object_Id; Key : Atom);
    --  Add the property that S adds to O's present shape (S's parent), with V.
    procedure Add_Shaped (H : in out Store; O : Object_Id; S : Shape_Id; V : Value);
    --  Add or replace O's own data property Key.

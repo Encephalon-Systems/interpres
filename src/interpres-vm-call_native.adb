@@ -2504,6 +2504,7 @@ begin
                   begin
                      R := True_Value;
                      if H.Objects (O).Class in Array_Object | Arguments_Object and then Index_Of_String (Key) >= 0
+                       and then not Has_Own_Named (O, Key)   --  an element with attributes: below
                      then
                         if H.Objects (O).Frozen or else H.Objects (O).Sealed then
                            R := False_Value;
@@ -2514,7 +2515,7 @@ begin
                         Find_Own (H.all, O, Key, Slot, E);
                         if Slot /= 0 and then H.Slots (Slot).Kind /= Empty then
                            if H.Shapes (E).Configurable then
-                              H.Slots (Slot) := Empty_Value;
+                              Delete_Own (H.all, O, Key);
                            else
                               R := False_Value;
                            end if;
