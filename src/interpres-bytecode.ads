@@ -47,7 +47,7 @@ package Interpres.Bytecode with SPARK_Mode is
       Get_Keyed,           --                        [o k] -> [v]
       Get_Keyed_Keep,      --                        [o k] -> [o v]
       Set_Keyed,           --  B: strict             [o k v] -> [v]
-      Define_Named,        --  A: key                [o v] -> [o]   (an object literal's property)
+      Define_Named,        --  A: key, C: cache      [o v] -> [o]   (an object literal's property)
       Define_Keyed,        --                        [o k v] -> [o]
       Define_Getter,       --  A: key, or 0 for [o k f] -> [o]
       Define_Setter,
@@ -113,6 +113,17 @@ package Interpres.Bytecode with SPARK_Mode is
       Iter_Value,          --                         [it] -> [it v]  (v undefined once it is done)
       Iter_Rest,           --                         [it] -> [it a]  (the rest of it, as an array)
 
+      --  Pairs and triples the compiler joins (Interpres.Compiler.Join). The
+      --  first instruction's code is replaced; the ones after it stay in
+      --  their places, give their operands, and are skipped, so a jump to one
+      --  of them still finds it.
+      Load_Two_Locals,     --  Load_Local, Load_Local
+      Put_Load_Local,      --  Put_Local, Load_Local
+      Clear_Local,         --  Push_Empty, Put_Local     A: the register
+      Load_Local_Number,   --  Load_Local, Push_Number
+      Inc_Local,           --  Load_Local, Inc, Put_Local, of one register
+      Load_Checked_Ctx,    --  Load_Ctx, Check_Ctx
+
       Debugger);
 
    type Instruction is record
@@ -148,6 +159,7 @@ package Interpres.Bytecode with SPARK_Mode is
       Uses_Arguments : Boolean := False;
       Has_Rest    : Boolean := False;     --  the arguments past Params go to register Params, as an array
       Simple_Params : Boolean := True;    --  no defaults, patterns or rest: arguments fill registers
+      Plain_Call  : Boolean := False;     --  a call only fills registers: no arguments object, rest or coroutine
       Length      : Natural := 0;         --  its length property
       Node        : Natural := 0;         --  its syntax node (for toString and errors)
       Is_Generator : Boolean := False;
@@ -157,14 +169,24 @@ package Interpres.Bytecode with SPARK_Mode is
    type Function_Table is array (1 .. Max_Functions) of Function_Info;
    pragma Suppress_Initialization (Function_Table);
 
-   --  Inline caches: a property instruction's last (shape, slot), and
-   --  where it was found (0: the object itself, else the holder).
+   --  Inline caches: what a property instruction found last, for objects
+   --  of one shape. A read finds the slot in the object itself (In_Own),
+   --  in an object of its prototype chain (In_Proto: Holder, good while the
+   --  heap's Proto_Epoch stands), or behind a module namespace's getter
+   --  (In_Binding: Holder is the namespace, Slot is in the slot pool). A
+   --  write also keeps the last shape it added its property to
+   --  (Add_Shape), the one that made (Next), and the epoch in which no
+   --  setter or read-only property stood in the way up the chain.
    Max_Caches : constant := 2**20;
+   type Cache_Place is (In_Own, In_Proto, In_Binding, In_String_Proto);
    type Cache is record
-      Shape  : Shape_Id := 0;
-      Holder : Object_Id := 0;
-      Holder_Shape : Shape_Id := 0;
-      Slot   : Natural := 0;       --  the slot's offset in its object
+      Shape     : Shape_Id := 0;
+      Place     : Cache_Place := In_Own;
+      Holder    : Object_Id := 0;
+      Slot      : Natural := 0;       --  the slot's offset in its object
+      Epoch     : Interfaces.Unsigned_64 := 0;
+      Add_Shape : Shape_Id := 0;
+      Next      : Shape_Id := 0;
    end record;
    type Cache_Table is array (1 .. Max_Caches) of Cache;
    pragma Suppress_Initialization (Cache_Table);

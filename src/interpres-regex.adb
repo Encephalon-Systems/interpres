@@ -1093,6 +1093,23 @@ package body Interpres.Regex is
 
    ------------------------------------------------------------------ match
 
+   type Entry_Kind is (Branch, Restore_Cap, Restore_Reg);
+   type Back_Entry is record
+      Kind : Entry_Kind := Branch;
+      A    : Natural := 0;     --  pc, or the capture / register
+      B    : Integer := 0;     --  position, or the old value
+   end record;
+
+   --  The backtrack stack: it starts small and doubles, up to Max_Back.
+   --  One is kept from match to match (a match never runs another), and
+   --  given back when a match has made it larger than Keep_Back.
+   Max_Back  : constant := 2**20;
+   Keep_Back : constant := 2**12;
+   type Back_Array is array (Positive range <>) of Back_Entry;
+   type Back_Access is access Back_Array;
+   procedure Free is new Ada.Unchecked_Deallocation (Back_Array, Back_Access);
+   Back : Back_Access := new Back_Array (1 .. 256);
+
    procedure Match (P : Pattern; S : Unit_Array; From : Natural; Sticky : Boolean; Caps : out Capture_Array;
                     Found : out Boolean; Too_Long : out Boolean)
    is
@@ -1103,19 +1120,6 @@ package body Interpres.Regex is
       Cap : Capture_Array (0 .. NC - 1) := [others => -1];
       Reg : Capture_Array (1 .. Natural'Max (P.Regs, 1)) := [others => -1];
 
-      type Entry_Kind is (Branch, Restore_Cap, Restore_Reg);
-      type Back_Entry is record
-         Kind : Entry_Kind := Branch;
-         A    : Natural := 0;     --  pc, or the capture / register
-         B    : Integer := 0;     --  position, or the old value
-      end record;
-      --  The backtrack stack: it starts small and doubles, up to Max_Back,
-      --  and is freed when the match is over.
-      Max_Back : constant := 2**20;
-      type Back_Array is array (Positive range <>) of Back_Entry;
-      type Back_Access is access Back_Array;
-      procedure Free is new Ada.Unchecked_Deallocation (Back_Array, Back_Access);
-      Back : Back_Access := new Back_Array (1 .. 256);
       Top  : Natural := 0;
       Steps : Natural := 0;
       Budget : constant Natural := 2_000_000_000;
@@ -1139,7 +1143,7 @@ package body Interpres.Regex is
       function Unit_At (I : Natural) return Natural is (Natural (S (S'First + I)));
 
       function In_Class (K : Positive; C : Natural) return Boolean is
-         Cl : constant Class_Rec := P.Classes (K);
+         Cl : Class_Rec renames P.Classes (K);
          function Has (X : Natural) return Boolean is
          begin
             for J in Cl.First .. Cl.Last loop
@@ -1224,7 +1228,7 @@ package body Interpres.Regex is
                return False;
             end if;
             declare
-               I    : constant Instruction := P.Code (PC);
+               I    : Instruction renames P.Code (PC);
                Fail : Boolean := False;
             begin
                case I.Kind is
@@ -1379,6 +1383,31 @@ package body Interpres.Regex is
          end loop;
       end Run;
 
+      procedure Shrink is
+      begin
+         if Back'Last > Keep_Back then
+            Free (Back);
+            Back := new Back_Array (1 .. 256);
+         end if;
+      end Shrink;
+
+      --  What every match must start with, when the program says so before
+      --  its first choice: a character or a class, 0 when neither.
+      function First_Test return Natural is
+      begin
+         if not U and then not IC then
+            for K in P.Code'Range loop
+               case P.Code (K).Kind is
+                  when I_Save | I_Reset | I_Mark => null;
+                  when I_Char | I_Class => return K;
+                  when others => return 0;
+               end case;
+            end loop;
+         end if;
+         return 0;
+      end First_Test;
+
+      Need  : constant Natural := First_Test;
       Start : Natural := From;
    begin
       Found := False;
@@ -1387,18 +1416,30 @@ package body Interpres.Regex is
       --  A sub-run ends in I_Match when the pattern's own end does: the
       --  main program's last instruction.
       while Start <= Len loop
+         if Need > 0 and then not Sticky then
+            if P.Code (Need).Kind = I_Char then
+               while Start < Len and then Unit_At (Start) /= P.Code (Need).A loop
+                  Start := Start + 1;
+               end loop;
+            else
+               while Start < Len and then not In_Class (P.Code (Need).A, Unit_At (Start)) loop
+                  Start := Start + 1;
+               end loop;
+            end if;
+            exit when Start = Len;
+         end if;
          Cap := [others => -1];
          Reg := [others => -1];
          Top := 0;
          if Run (1, Start, -1) then
             Found := True;
             Caps (Caps'First .. Caps'First + NC - 1) := Cap;
-            Free (Back);
+            Shrink;
             return;
          end if;
          if Gave_Up then
             Too_Long := True;
-            Free (Back);
+            Shrink;
             return;
          end if;
          exit when Sticky;
@@ -1411,7 +1452,7 @@ package body Interpres.Regex is
             Start := Start + 1;
          end if;
       end loop;
-      Free (Back);
+      Shrink;
    end Match;
 
 end Interpres.Regex;

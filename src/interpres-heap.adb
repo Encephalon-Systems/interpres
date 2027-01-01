@@ -2,17 +2,21 @@ with Interpres.UTF8;
 
 package body Interpres.Heap with SPARK_Mode is
 
-   procedure Reset (H : in out Store) is
+   procedure Reset (H : in out Store; Zeroed : Boolean := False) is
    begin
       H.Unit_Count := 0;
       H.Str_Count := 0;
-      H.Atoms := [others => 0];
       H.Shape_Count := 0;
-      H.Links := [others => 0];
+      H.Proto_Epoch := 1;
       H.Obj_Count := 0;
       H.Slot_Count := 0;
       H.Ctx_Count := 0;
       H.Full := False;
+      if not Zeroed then
+         H.Atoms := [others => 0];
+         H.Links := [others => 0];
+         H.Lookups := [others => <>];
+      end if;
    end Reset;
 
    ------------------------------------------------------------------------
@@ -38,14 +42,34 @@ package body Interpres.Heap with SPARK_Mode is
          H.Full := True;
          return;
       end if;
-      for K in U'Range loop
-         H.Units (H.Unit_Count + 1 + (K - U'First)) := U (K);
-      end loop;
+      H.Units (H.Unit_Count + 1 .. H.Unit_Count + U'Length) := U;
       New_Entry (H, H.Unit_Count + 1, U'Length, S);
       H.Unit_Count := H.Unit_Count + U'Length;
    end Make_String;
 
+   procedure Make_From_UTF8 (H : in out Store; T : String; S : out String_Id);
+
+   function Is_ASCII (T : String) return Boolean is (for all C of T => Character'Pos (C) < 16#80#);
+
    procedure Make_String (H : in out Store; T : String; S : out String_Id) is
+   begin
+      if not Is_ASCII (T) then
+         Make_From_UTF8 (H, T, S);
+         return;
+      end if;
+      S := 0;
+      if T'Length > Max_Units - H.Unit_Count then
+         H.Full := True;
+         return;
+      end if;
+      for K in 1 .. T'Length loop
+         H.Units (H.Unit_Count + K) := Character'Pos (T (T'First + K - 1));
+      end loop;
+      New_Entry (H, H.Unit_Count + 1, T'Length, S);
+      H.Unit_Count := H.Unit_Count + T'Length;
+   end Make_String;
+
+   procedure Make_From_UTF8 (H : in out Store; T : String; S : out String_Id) is
       B : Byte_Array (1 .. T'Length);
       U : Unit_Array (1 .. T'Length * 2 + 1);
       N : Natural := 0;
@@ -69,7 +93,19 @@ package body Interpres.Heap with SPARK_Mode is
          end;
       end loop;
       Make_String (H, U (1 .. N), S);
-   end Make_String;
+   end Make_From_UTF8;
+
+   --  N units of the pool from From, copied to To (apart from them).
+   procedure Copy_Units (H : in out Store; From, To : Positive; N : Natural) is
+   begin
+      if N <= 8 then
+         for K in 0 .. N - 1 loop
+            H.Units (To + K) := H.Units (From + K);
+         end loop;
+      else
+         H.Units (To .. To + N - 1) := H.Units (From .. From + N - 1);
+      end if;
+   end Copy_Units;
 
    procedure Concat (H : in out Store; A, B : String_Id; S : out String_Id) is
       LA : constant Natural := Length (H, A);
@@ -82,31 +118,61 @@ package body Interpres.Heap with SPARK_Mode is
       elsif LA = 0 then
          S := B;
          return;
-      elsif LB > Max_Units - H.Unit_Count or else LA > Max_Units - H.Unit_Count - LB then
+      elsif H.Strings (A).Room >= LB then
+         --  A was left room: B's units go there. Only the newest string on
+         --  these units may use it, so A gives its room up.
+         declare
+            First : constant Positive := H.Strings (A).First;
+            Room  : constant Natural := H.Strings (A).Room - LB;
+         begin
+            Copy_Units (H, H.Strings (B).First, First + LA, LB);
+            New_Entry (H, First, LA + LB, S);
+            if S /= 0 then
+               H.Strings (A).Room := 0;
+               H.Strings (S).Room := Room;
+               H.Strings (S).Built := True;
+            end if;
+         end;
+         return;
+      elsif H.Strings (A).First + LA = H.Strings (B).First then
+         --  B's units already follow A's: one window over both.
+         New_Entry (H, H.Strings (A).First, LA + LB, S);
+         if S /= 0 then
+            H.Strings (S).Built := True;
+         end if;
+         return;
+      elsif LB > Max_Units - H.Unit_Count then
          H.Full := True;
          return;
       end if;
       if H.Strings (A).First + LA - 1 = H.Unit_Count then
          --  A ends the pool: B's units go after it, and the new string is
          --  a longer window on the same units (A itself is unchanged).
-         for K in 1 .. LB loop
-            H.Units (H.Unit_Count + K) := Unit (H, B, K);
-         end loop;
+         Copy_Units (H, H.Strings (B).First, H.Unit_Count + 1, LB);
          H.Unit_Count := H.Unit_Count + LB;
          New_Entry (H, H.Strings (A).First, LA + LB, S);
+      elsif LA > Max_Units - H.Unit_Count - LB then
+         H.Full := True;
+         return;
       else
          declare
             Start : constant Positive := H.Unit_Count + 1;
+            Left  : constant Natural := Max_Units - H.Unit_Count - LA - LB;
+            --  A string being built up gets room to double.
+            Room  : constant Natural := (if H.Strings (A).Built and then LA >= 32 then LA + LB else 0);
          begin
-            for K in 1 .. LA loop
-               H.Units (Start + K - 1) := Unit (H, A, K);
-            end loop;
-            for K in 1 .. LB loop
-               H.Units (Start + LA + K - 1) := Unit (H, B, K);
-            end loop;
+            Copy_Units (H, H.Strings (A).First, Start, LA);
+            Copy_Units (H, H.Strings (B).First, Start + LA, LB);
             H.Unit_Count := H.Unit_Count + LA + LB;
             New_Entry (H, Start, LA + LB, S);
+            if S /= 0 and then Room <= Left then
+               H.Strings (S).Room := Room;
+               H.Unit_Count := H.Unit_Count + Room;
+            end if;
          end;
+      end if;
+      if S /= 0 then
+         H.Strings (S).Built := True;
       end if;
    end Concat;
 
@@ -126,17 +192,19 @@ package body Interpres.Heap with SPARK_Mode is
          return True;
       elsif Length (H, A) /= Length (H, B) then
          return False;
-      elsif A in 1 .. H.Str_Count and then B in 1 .. H.Str_Count
-        and then H.Strings (A).Interned and then H.Strings (B).Interned
+      elsif A not in 1 .. H.Str_Count or else B not in 1 .. H.Str_Count then
+         return True;   --  both empty
+      elsif H.Strings (A).Interned and then H.Strings (B).Interned
       then
          return False;   --  two atoms: two texts
       end if;
-      for K in 1 .. Length (H, A) loop
-         if Unit (H, A, K) /= Unit (H, B, K) then
-            return False;
-         end if;
-      end loop;
-      return True;
+      declare
+         L  : constant Natural := Length (H, A);
+         FA : constant Positive := H.Strings (A).First;
+         FB : constant Positive := H.Strings (B).First;
+      begin
+         return L = 0 or else H.Units (FA .. FA + L - 1) = H.Units (FB .. FB + L - 1);
+      end;
    end Same_String;
 
    function Equals_Text (H : Store; A : String_Id; T : String) return Boolean is
@@ -227,6 +295,19 @@ package body Interpres.Heap with SPARK_Mode is
       return V;
    end Hash_Of;
 
+   procedure Hash_String (H : in out Store; S : String_Id; V : out Unsigned_32) is
+   begin
+      if S not in 1 .. H.Str_Count then
+         V := Hash_Of (H, S);
+         return;
+      end if;
+      if not H.Strings (S).Hashed then
+         H.Strings (S).Hash := Hash_Of (H, S);
+         H.Strings (S).Hashed := True;
+      end if;
+      V := H.Strings (S).Hash;
+   end Hash_String;
+
    procedure Intern (H : in out Store; S : String_Id; A : out Atom) is
       V : Unsigned_32;
       B : Natural;
@@ -238,11 +319,7 @@ package body Interpres.Heap with SPARK_Mode is
          A := S;
          return;
       end if;
-      if not H.Strings (S).Hashed then
-         H.Strings (S).Hash := Hash_Of (H, S);
-         H.Strings (S).Hashed := True;
-      end if;
-      V := H.Strings (S).Hash;
+      Hash_String (H, S, V);
       B := Natural (V mod Atom_Buckets);
       for Probe in 1 .. Atom_Buckets loop
          declare
@@ -266,6 +343,25 @@ package body Interpres.Heap with SPARK_Mode is
    procedure Intern (H : in out Store; T : String; A : out Atom) is
       S : String_Id;
    begin
+      if Is_ASCII (T) then
+         declare
+            V : Unsigned_32 := 2_166_136_261;     --  as Hash_Of
+            B : Natural;
+         begin
+            for C of T loop
+               V := (V xor Unsigned_32'(Character'Pos (C))) * 16_777_619;
+            end loop;
+            B := Natural (V mod Atom_Buckets);
+            for Probe in 1 .. Atom_Buckets loop
+               exit when H.Atoms (B) = 0;
+               if H.Strings (H.Atoms (B)).Hash = V and then Equals_Text (H, H.Atoms (B), T) then
+                  A := H.Atoms (B);
+                  return;
+               end if;
+               B := (B + 1) mod Atom_Buckets;
+            end loop;
+         end;
+      end if;
       Make_String (H, T, S);
       Intern (H, S, A);
    end Intern;
@@ -279,9 +375,14 @@ package body Interpres.Heap with SPARK_Mode is
                mod Shape_Links));
 
    procedure Root (H : in out Store; Proto : Object_Id; S : out Shape_Id) is
-      B : Natural := Link_Hash (0, 0, 16 + Proto);
+      B : Natural;
    begin
       S := 0;
+      if Proto in 1 .. H.Obj_Count and then H.Objects (Proto).Root /= 0 then
+         S := H.Objects (Proto).Root;
+         return;
+      end if;
+      B := Link_Hash (0, 0, 16 + Proto);
       for Probe in 1 .. Shape_Links loop
          declare
             Here : constant Shape_Id := H.Links (B);
@@ -296,6 +397,9 @@ package body Interpres.Heap with SPARK_Mode is
                                             others => <>);
                H.Links (B) := H.Shape_Count;
                S := H.Shape_Count;
+               if Proto in 1 .. H.Obj_Count then
+                  H.Objects (Proto).Root := S;
+               end if;
                return;
             elsif H.Shapes (Here).Parent = 0 and then H.Shapes (Here).Key = 0
               and then H.Shapes (Here).Proto = Proto
@@ -308,6 +412,42 @@ package body Interpres.Heap with SPARK_Mode is
       end loop;
       H.Full := True;
    end Root;
+
+   --  Jump pointers (Myers' skew-binary scheme): a shape with Count
+   --  properties points at its parent or well past it, so that the
+   --  ancestor with any given Count is at most about 2 log2 steps away.
+   function Jump_Of (H : Store; Base : Shape_Id) return Shape_Id is
+   begin
+      if Base = 0 then
+         return 0;
+      end if;
+      declare
+         J : constant Shape_Id := H.Shapes (Base).Jump;
+      begin
+         if J /= 0 and then H.Shapes (J).Jump /= 0
+           and then H.Shapes (Base).Count - H.Shapes (J).Count
+                    = H.Shapes (J).Count - H.Shapes (H.Shapes (J).Jump).Count
+         then
+            return H.Shapes (J).Jump;
+         else
+            return Base;
+         end if;
+      end;
+   end Jump_Of;
+
+   --  The shape in Base's chain that has Count properties (Count <= Base's).
+   function Ancestor (H : Store; Base : Shape_Id; Count : Natural) return Shape_Id is
+      S : Shape_Id := Base;
+   begin
+      while S /= 0 and then H.Shapes (S).Count > Count loop
+         if H.Shapes (S).Jump /= 0 and then H.Shapes (H.Shapes (S).Jump).Count >= Count then
+            S := H.Shapes (S).Jump;
+         else
+            S := H.Shapes (S).Parent;
+         end if;
+      end loop;
+      return S;
+   end Ancestor;
 
    procedure Add_Key (H : in out Store; Base : Shape_Id; Key : Atom;
                       Enumerable, Writable, Configurable, Accessor : Boolean; S : out Shape_Id) is
@@ -331,7 +471,8 @@ package body Interpres.Heap with SPARK_Mode is
                   Slot => (if Base = 0 then 0 else H.Shapes (Base).Count),
                   Count => (if Base = 0 then 1 else H.Shapes (Base).Count + 1),
                   Enumerable => Enumerable, Writable => Writable, Configurable => Configurable,
-                  Accessor => Accessor);
+                  Accessor => Accessor, Jump => Jump_Of (H, Base), Same_Key => H.Strings (Key).Shapes);
+               H.Strings (Key).Shapes := H.Shape_Count;
                H.Links (B) := H.Shape_Count;
                S := H.Shape_Count;
                return;
@@ -348,16 +489,49 @@ package body Interpres.Heap with SPARK_Mode is
       H.Full := True;
    end Add_Key;
 
-   function Find_Key (H : Store; Base : Shape_Id; Key : Atom) return Shape_Id is
-      S : Shape_Id := Base;
+   procedure Find_Key (H : in out Store; Base : Shape_Id; Key : Atom; Found : out Shape_Id) is
+      Few : constant := 8;   --  chains this short are walked, and this many shapes of one key tried
+      B   : constant Unsigned_32 :=
+        (Unsigned_32 (Base) * 2_654_435_761 xor Unsigned_32 (Key) * 40_503) mod Lookup_Size;
+      S   : Shape_Id := Base;
    begin
+      Found := 0;
+      if Base = 0 or else Key = 0 or else H.Shapes (Base).Key = 0 then
+         return;
+      elsif H.Lookups (B).Base = Base and then H.Lookups (B).Key = Key then
+         Found := H.Lookups (B).Found;
+         return;
+      end if;
+      if H.Shapes (Base).Count > Few then
+         --  The other way round: of the shapes that add Key, the one in
+         --  Base's chain, when they are few.
+         S := H.Strings (Key).Shapes;
+         for Tries in 1 .. Few loop
+            exit when S = 0;
+            if H.Shapes (S).Count <= H.Shapes (Base).Count
+              and then Ancestor (H, Base, H.Shapes (S).Count) = S
+            then
+               exit;
+            end if;
+            S := H.Shapes (S).Same_Key;
+         end loop;
+         if S = 0 or else (H.Shapes (S).Count <= H.Shapes (Base).Count
+                           and then Ancestor (H, Base, H.Shapes (S).Count) = S)
+         then
+            Found := S;
+            H.Lookups (B) := (Base => Base, Key => Key, Found => Found);
+            return;
+         end if;
+         S := Base;
+      end if;
       while S /= 0 and then H.Shapes (S).Key /= 0 loop
          if H.Shapes (S).Key = Key then
-            return S;
+            Found := S;
+            exit;
          end if;
          S := H.Shapes (S).Parent;
       end loop;
-      return 0;
+      H.Lookups (B) := (Base => Base, Key => Key, Found => Found);
    end Find_Key;
 
    ------------------------------------------------------------------------
@@ -381,6 +555,15 @@ package body Interpres.Heap with SPARK_Mode is
          H.Objects (O).Shape := R;
       end;
    end New_Object;
+
+   --  O's shape is about to change: what was found along a chain through it
+   --  may no longer hold.
+   procedure Touch (H : in out Store; O : Object_Id) is
+   begin
+      if H.Objects (O).Root /= 0 then
+         H.Proto_Epoch := H.Proto_Epoch + 1;
+      end if;
+   end Touch;
 
    --  O's shape again from its root for Proto, with Key's attributes
    --  changed when Key is not 0 (the slots keep their places).
@@ -417,6 +600,7 @@ package body Interpres.Heap with SPARK_Mode is
          end loop;
       end;
       if New_S /= 0 then
+         Touch (H, O);
          H.Objects (O).Proto := Proto;
          H.Objects (O).Shape := New_S;
       end if;
@@ -483,6 +667,7 @@ package body Interpres.Heap with SPARK_Mode is
             end;
          end loop;
          if New_S /= 0 then
+            Touch (H, O);
             H.Objects (O).Shape := New_S;
             S := New_S;
             for K in reverse 1 .. N loop
@@ -526,6 +711,7 @@ package body Interpres.Heap with SPARK_Mode is
          end loop;
       end;
       if New_S /= 0 then
+         Touch (H, O);
          H.Objects (O).Shape := New_S;
       end if;
    end Lock;
@@ -547,12 +733,13 @@ package body Interpres.Heap with SPARK_Mode is
       Rebuild (H, O, H.Objects (O).Proto, Key, Enumerable, Writable, Configurable, Accessor);
    end Set_Attributes;
 
-   procedure Find_Own (H : Store; O : Object_Id; Key : Atom; Slot : out Slot_Index; Entry_Shape : out Shape_Id) is
+   procedure Find_Own (H : in out Store; O : Object_Id; Key : Atom; Slot : out Slot_Index;
+                       Entry_Shape : out Shape_Id) is
    begin
       Slot := 0;
       Entry_Shape := 0;
       if O in 1 .. H.Obj_Count then
-         Entry_Shape := Find_Key (H, H.Objects (O).Shape, Key);
+         Find_Key (H, H.Objects (O).Shape, Key, Entry_Shape);
          if Entry_Shape /= 0 then
             Slot := H.Objects (O).Slots + H.Shapes (Entry_Shape).Slot;
          end if;
@@ -560,7 +747,7 @@ package body Interpres.Heap with SPARK_Mode is
    end Find_Own;
 
    --  Room in the slot pool for N values, at First.
-   procedure Reserve (H : in out Store; N : Natural; First : out Slot_Index) is
+   procedure Reserve (H : in out Store; N : Natural; First : out Slot_Index; Fill : Value := Empty_Value) is
    begin
       if N > Max_Slots - H.Slot_Count then
          H.Full := True;
@@ -569,7 +756,7 @@ package body Interpres.Heap with SPARK_Mode is
       end if;
       First := H.Slot_Count + 1;
       for K in First .. H.Slot_Count + N loop
-         H.Slots (K) := Empty_Value;
+         H.Slots (K) := Fill;
       end loop;
       H.Slot_Count := H.Slot_Count + N;
    end Reserve;
@@ -577,13 +764,11 @@ package body Interpres.Heap with SPARK_Mode is
    procedure Add_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True;
                       Accessor : Boolean := False) is
-      S    : Shape_Id;
-      Used : Natural;
+      S : Shape_Id;
    begin
       if O not in 1 .. H.Obj_Count then
          return;
       end if;
-      Used := (if H.Objects (O).Shape = 0 then 0 else H.Shapes (H.Objects (O).Shape).Count);
       if H.Objects (O).Shape = 0 then
          declare
             R : Shape_Id;
@@ -593,9 +778,14 @@ package body Interpres.Heap with SPARK_Mode is
          end;
       end if;
       Add_Key (H, H.Objects (O).Shape, Key, Enumerable, Writable, Configurable, Accessor, S);
-      if S = 0 then
-         return;
+      if S /= 0 then
+         Add_Shaped (H, O, S, V);
       end if;
+   end Add_Own;
+
+   procedure Add_Shaped (H : in out Store; O : Object_Id; S : Shape_Id; V : Value) is
+      Used : constant Natural := H.Shapes (S).Slot;
+   begin
       if Used = H.Objects (O).Capacity then
          --  Grow: twice the room, the slots copied (the old are left).
          declare
@@ -621,9 +811,10 @@ package body Interpres.Heap with SPARK_Mode is
             end if;
          end;
       end if;
+      Touch (H, O);
       H.Slots (H.Objects (O).Slots + Used) := V;
       H.Objects (O).Shape := S;
-   end Add_Own;
+   end Add_Shaped;
 
    procedure Put_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True) is
@@ -722,7 +913,7 @@ package body Interpres.Heap with SPARK_Mode is
          return;
       end if;
       if Count > 0 then
-         Reserve (H, Count, First);
+         Reserve (H, Count, First, Undefined_Value);
          if First = 0 then
             return;
          end if;

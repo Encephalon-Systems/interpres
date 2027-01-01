@@ -1,3 +1,4 @@
+with Ada.Unchecked_Conversion;
 with Interfaces; use Interfaces;
 
 package body Interpres.Numbers with SPARK_Mode is
@@ -237,18 +238,112 @@ package body Interpres.Numbers with SPARK_Mode is
 
    function Is_Char (B : Byte; C : Character) return Boolean is (B = Byte (Character'Pos (C)));
 
+   ------------------------------------------------------------------------
+   --  The common literal, by the machine's arithmetic
+   ------------------------------------------------------------------------
+
+   type Power_Table is array (0 .. 22) of Long_Float;
+   --  Every one is exactly a double (5**22 < 2**53).
+   Powers : constant Power_Table :=
+     [1.0E0, 1.0E1, 1.0E2, 1.0E3, 1.0E4, 1.0E5, 1.0E6, 1.0E7, 1.0E8, 1.0E9, 1.0E10, 1.0E11, 1.0E12, 1.0E13,
+      1.0E14, 1.0E15, 1.0E16, 1.0E17, 1.0E18, 1.0E19, 1.0E20, 1.0E21, 1.0E22];
+
+   --  A plain decimal (digits, at most one point, an exponent) whose
+   --  digits make an integer M <= 2**53 and whose scale is a power of ten
+   --  up to 22: both are doubles, so one multiplication or division of
+   --  them, which the machine rounds correctly, is the value (Clinger's
+   --  fast path). Done False for any other text, which is then read the
+   --  general way. The bodies of arithmetic are outside SPARK, as in
+   --  Interpres.Doubles.
+   procedure Simple_Decimal (S : Text; First, Last : Positive; Value : out Double_Bits; Done : out Boolean)
+   with Pre => First <= Last and then First >= S'First and then Last <= S'Last;
+
+   procedure Simple_Decimal (S : Text; First, Last : Positive; Value : out Double_Bits; Done : out Boolean)
+   with SPARK_Mode => Off
+   is
+      function To_Bits is new Ada.Unchecked_Conversion (Long_Float, Double_Bits);
+      M      : Unsigned_64 := 0;
+      Scale  : Integer := 0;
+      Digs   : Natural := 0;       --  digits read (any)
+      Point  : Boolean := False;
+      K      : Positive := First;
+   begin
+      Value := 0;
+      Done := False;
+      --  A 0 before another digit: a legacy octal, or a NonOctalDecimal.
+      if Last > First and then S (First) = 16#30# and then S (First + 1) in 16#30# .. 16#39# then
+         return;
+      end if;
+      while K <= Last loop
+         if S (K) in 16#30# .. 16#39# then
+            if M >= 900_719_925_474_099 then   --  M * 10 + 9 might pass 2**53
+               return;
+            end if;
+            M := M * 10 + Unsigned_64 (S (K) - 16#30#);
+            Digs := Digs + 1;
+            if Point then
+               Scale := Scale - 1;
+            end if;
+         elsif S (K) = 16#2E# and then not Point then
+            Point := True;
+         else
+            exit;
+         end if;
+         K := K + 1;
+      end loop;
+      if Digs = 0 then
+         return;
+      end if;
+      if K <= Last then
+         if S (K) not in 16#45# | 16#65# or else K = Last then
+            return;
+         end if;
+         declare
+            Neg : Boolean := False;
+            Exp : Natural := 0;
+         begin
+            K := K + 1;
+            if S (K) in 16#2B# | 16#2D# then
+               Neg := S (K) = 16#2D#;
+               K := K + 1;
+            end if;
+            if K > Last or else Last - K > 3 then
+               return;
+            end if;
+            while K <= Last loop
+               if S (K) not in 16#30# .. 16#39# then
+                  return;
+               end if;
+               Exp := Exp * 10 + Natural (S (K) - 16#30#);
+               K := K + 1;
+            end loop;
+            Scale := Scale + (if Neg then -Exp else Exp);
+         end;
+      end if;
+      if M = 0 then
+         Done := True;
+      elsif Scale in 0 .. 22 then
+         Value := To_Bits (Long_Float (M) * Powers (Scale));
+         Done := True;
+      elsif Scale in -22 .. -1 then
+         Value := To_Bits (Long_Float (M) / Powers (-Scale));
+         Done := True;
+      end if;
+   end Simple_Decimal;
+
    --  The significant decimal digits kept: past them only whether any is
    --  nonzero matters, which a final 1 stands for (800 > 767, the most a
    --  halfway case between two doubles can need).
    Max_Digits : constant := 800;
 
-   procedure Numeric_Value
+   procedure General_Value
      (S      : Text;
       First  : Positive;
       Last   : Positive;
       Value  : out Double_Bits;
       Legacy : out Boolean;
       Result : out Number_Status)
+   with Pre => First <= Last and then First >= S'First and then Last <= S'Last and then S'Last < Positive'Last - 4
    is
       Overflow : Boolean := False;
       D        : Big;
@@ -425,20 +520,24 @@ package body Interpres.Numbers with SPARK_Mode is
                elsif Sh < 0 then
                   Shift_Up (Den, -Sh, Overflow);
                end if;
+               --  Long division a bit at a time: Den is set against Num's top
+               --  once, then Num moves up a bit for each bit of the quotient.
                declare
-                  Top : constant Integer := Bit_Length (Num) - Bit_Length (Den) + 1;
+                  Top : constant Integer := Integer'Min (Bit_Length (Num) - Bit_Length (Den) + 1, 62);
                begin
-                  for Bit_K in reverse 0 .. Integer'Min (Top, 62) loop
-                     declare
-                        T : Big := Den;
-                     begin
-                        Shift_Up (T, Bit_K, Overflow);
-                        if T <= Num then
-                           Subtract (Num, T);
+                  if Top >= 0 then
+                     Shift_Up (Den, Top, Overflow);
+                     for Bit_K in reverse 0 .. Top loop
+                        if Den <= Num then
+                           Subtract (Num, Den);
                            Q := Q or Shift_Left (1, Bit_K);
                         end if;
-                     end;
-                  end loop;
+                        exit when Num.Len = 0;
+                        if Bit_K > 0 then
+                           Mul_Add (Num, 2, 0, Overflow);
+                        end if;
+                     end loop;
+                  end if;
                end;
                Rest := Num.Len > 0;
                Value := Round (Q, -Sh, Rest);
@@ -447,6 +546,25 @@ package body Interpres.Numbers with SPARK_Mode is
       end;
       if Overflow then
          Result := Bad_Literal;   --  cannot be: Max_Limbs holds every number above
+      end if;
+   end General_Value;
+
+   procedure Numeric_Value
+     (S      : Text;
+      First  : Positive;
+      Last   : Positive;
+      Value  : out Double_Bits;
+      Legacy : out Boolean;
+      Result : out Number_Status)
+   is
+      Done : Boolean;
+   begin
+      Simple_Decimal (S, First, Last, Value, Done);
+      if Done then
+         Legacy := False;
+         Result := Ok;
+      else
+         General_Value (S, First, Last, Value, Legacy, Result);
       end if;
    end Numeric_Value;
 

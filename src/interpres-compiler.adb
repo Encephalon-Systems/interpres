@@ -1643,7 +1643,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                   elsif P.Flag then
                      Emit (Define_Keyed, N => E);
                   else
-                     Emit (Define_Named, Key_Atom (P.A), N => E);
+                     Emit (Define_Named, Key_Atom (P.A), 0, New_Cache, E);
                   end if;
                end;
             end if;
@@ -3025,6 +3025,56 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       Pg.Funcs (Info).Registers := Scopes (F).Registers;
    end Function_Code;
 
+   --  Join the common runs of instructions from From on (see Bytecode).
+   procedure Join (P : in out Program; From : Positive) is
+      K : Positive := From;
+   begin
+      while K < P.Code_Count loop
+         declare
+            I : Instruction renames P.Code (K);
+            J : Instruction renames P.Code (K + 1);
+         begin
+            case I.Code is
+               when Load_Local =>
+                  if J.Code = Inc and then K + 2 <= P.Code_Count and then P.Code (K + 2).Code = Put_Local
+                    and then P.Code (K + 2).A = I.A
+                  then
+                     I.Code := Inc_Local;
+                  elsif J.Code = Load_Local
+                    and then not (K + 2 <= P.Code_Count and then P.Code (K + 2).Code in Inc | Push_Number)
+                  then
+                     I.Code := Load_Two_Locals;
+                     K := K + 1;
+                  elsif J.Code = Push_Number then
+                     I.Code := Load_Local_Number;
+                     K := K + 1;
+                  end if;
+               when Put_Local =>
+                  if J.Code = Load_Local
+                    and then not (K + 2 <= P.Code_Count and then P.Code (K + 2).Code in Inc | Push_Number | Load_Local)
+                  then
+                     I.Code := Put_Load_Local;
+                     K := K + 1;
+                  end if;
+               when Push_Empty =>
+                  if J.Code = Put_Local then
+                     I.Code := Clear_Local;
+                     I.A := J.A;
+                     K := K + 1;
+                  end if;
+               when Load_Ctx =>
+                  if J.Code = Check_Ctx then
+                     I.Code := Load_Checked_Ctx;
+                     K := K + 1;
+                  end if;
+               when others =>
+                  null;
+            end case;
+         end;
+         K := K + 1;
+      end loop;
+   end Join;
+
    procedure Compile
      (S      : Text;
       T      : Tree;
@@ -3037,7 +3087,9 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       Why_Last : out Natural;
       Module : Boolean := False)
    is
-      Script : Natural;
+      Script     : Natural;
+      First_Func : constant Positive := P.Func_Count + 1;
+      First_Code : constant Positive := P.Code_Count + 1;
 
       --  Every name a pattern binds, captured (an export's getter reads it).
       procedure Capture_Pattern (P : Node_Id) is
@@ -3333,6 +3385,11 @@ package body Interpres.Compiler with SPARK_Mode => Off is
             end if;
          end loop;
       end if;
+      Join (P, First_Code);
+      for F in First_Func .. P.Func_Count loop
+         P.Funcs (F).Plain_Call := not (P.Funcs (F).Uses_Arguments or else P.Funcs (F).Has_Rest
+                                        or else P.Funcs (F).Is_Generator or else P.Funcs (F).Is_Async);
+      end loop;
       Status := (if Failed then Fail_Kind elsif H.Full then Too_Large else Ok);
       At_Pos := Fail_Pos;
       Why_Last := Fail_Last;

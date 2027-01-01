@@ -31,14 +31,21 @@ package body Interpres.Characters with SPARK_Mode is
       return C in 16#09# | 16#0B# | 16#0C# | 16#FEFF# or else In_Table (C, Space_Separator);
    end White_Space;
 
+   --  ASCII is most of every source text: answered without the table.
    function Identifier_Start (C : Code_Point) return Boolean is
    begin
+      if C < 16#80# then
+         return C in 16#24# | 16#5F# | 16#41# .. 16#5A# | 16#61# .. 16#7A#;
+      end if;
       pragma Assume (Sorted (ID_Start));
       return C in 16#24# | 16#5F# or else In_Table (C, ID_Start);
    end Identifier_Start;
 
    function Identifier_Part (C : Code_Point) return Boolean is
    begin
+      if C < 16#80# then
+         return C in 16#24# | 16#5F# | 16#30# .. 16#39# | 16#41# .. 16#5A# | 16#61# .. 16#7A#;
+      end if;
       pragma Assume (Sorted (ID_Continue));
       return C in 16#24# | 16#200C# | 16#200D# or else In_Table (C, ID_Continue);
    end Identifier_Part;

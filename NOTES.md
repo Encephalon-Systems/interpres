@@ -103,13 +103,59 @@ SPARK (no access types, no exceptions, bounded arenas), and proved after.
   and is shared by objects built the same way; each property instruction
   carries an inline cache (shape, slot), so a monomorphic access is two
   compares and a load.
-- Arrays keep dense elements; strings concatenate into ropes, flattened
-  when read.
+- Arrays keep dense elements; strings are flat, and one being
+  built up by `+=` is given room to grow, so appending is linear.
 - Numbers are doubles, the machine's arithmetic; a small-integer fast path
   if measurement asks for it.
 
 The yardstick is V8's own interpreter, `node --jitless` (Ignition): on this
 machine fib(27) takes about 15 ms there (with its JIT, far less).
+
+### Performance pass (2027-01-01)
+
+Milliseconds, best of three, one machine; the last column is `node
+--jitless`. Every output was compared with Node's.
+
+| Script | Before | After | jitless |
+|---|---|---|---|
+| acorn parsing itself | 1366 | 830 | 381 |
+| arrays (sieve, sort, map) | 1272 | 492 | 274 |
+| closures | 206 | 152 | 117 |
+| fib | 220 | 155 | 137 |
+| JSON | 2467 | 300 | 96 |
+| loop | 499 | 338 | 248 |
+| matrix product | 208 | 161 | 144 |
+| objects | 245 | 64 | 52 |
+| polymorphic calls | 174 | 131 | 85 |
+| properties | 307 | 202 | 114 |
+| strings | out of memory | 98 | 86 |
+| Firmamentum `edges` | 262 | 77 | 113 |
+| Firmamentum `fuzz` | 4133 | 2546 | 1290 |
+| Firmamentum `windows` | 4308 | 1893 | 664 |
+| Firmamentum `mutants` | 709 | 263 | 207 |
+| Firmamentum `ui` | 887 | 380 | 223 |
+
+What changed:
+
+- Caches also cover properties found on a prototype, bindings, string
+  methods and properties being added. A prototype hit is valid for one
+  `Proto_Epoch`, which moves when any prototype object's shape changes.
+- A property looked up in a shape goes through a table of recent lookups,
+  then a skip list (`Shape.Jump`), not the whole chain of shapes.
+- `Compiler.Join` fuses common pairs of instructions. Only the first
+  instruction's code changes and the second stays in place, so a jump to
+  the second still works. Plain script calls and returns stay in the fast
+  loop (`Function_Info.Plain_Call`).
+- Numbers are parsed and printed by a short exact path when they have few
+  digits, and by the old one otherwise.
+- A regex reads the subject in the heap rather than a copy for each match,
+  keeps its backtrack stack between matches, and skips to the first place
+  its leading character or class occurs.
+- The tables come from `calloc`, so an empty script starts in 7 ms, not 19.
+
+The changed units have NOT been through gnatprove since (it was not
+available); they pass the contracts build. That build runs out of stack on
+acorn parsing itself, as it did before.
 
 ## Firmamentum runs on it (2027-01-01)
 
@@ -118,7 +164,8 @@ by Node and by Interpres (`run_js -m`) and the TAP counts compared. 19 of
 21 files give Node's counts exactly (242 tests), among them the 4000-input
 fuzz file, the window of 100 000 rows, the lock of the built-ins and the
 mutant tests' exact messages. The other two need a Node runtime rather
-than a JavaScript engine, and are left out on purpose:
+than a JavaScript engine, and are left out on purpose (Node passes both, as it
+does the 19):
 
 - `templates_server` starts an HTTP server on a TCP port and fetches from
   it (`node:http`, `node:crypto`, writing files).
@@ -157,6 +204,13 @@ Heavy runs go under `systemd-run --user --scope -p MemoryMax=8G
 tables).
 
 ### Known gaps
+
+A property deleted and then assigned keeps its old attributes: after
+`delete o.x` of a getter, `o.x = 5` leaves `o.x` undefined. `toFixed` with
+many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
+the engine with STORAGE_ERROR. `**` can differ from V8 in the last
+digit. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
+supported.
 
 No GC; no species (`map` on an Array subclass gives a plain array); typed
 arrays are a JavaScript stand-in (`Uint8Array extends Array`); no async

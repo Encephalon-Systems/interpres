@@ -83,11 +83,13 @@ is
    end Advance;
 
    --  RegExpBuiltinExec (22.2.7.2): the match array, or null.
-   procedure Exec (O : Object_Id; S : String_Id; Res : out Value) is
+   --  For test (Only_Test) a match is just True: no array is made.
+   procedure Exec (O : Object_Id; S : String_Id; Res : out Value; Only_Test : Boolean := False) is
       P  : constant Pattern_Access := Prog (O);
       F  : constant Flag_Set := Flags_Of (P.all);
       GY : constant Boolean := F.Global or else F.Sticky;
-      U  : constant Unit_Array := Units (S);
+      SF : constant Natural := H.Strings (S).First;
+      SL : constant Natural := Length (H.all, S);
       LI : Natural := Last_Index (O);
       Caps : Capture_Array (0 .. 2 * Groups (P.all) + 1);
       Found, Too_Long : Boolean;
@@ -99,13 +101,14 @@ is
       if not GY then
          LI := 0;
       end if;
-      if LI > U'Length then
+      if LI > SL then
          if GY then
             Set_Last_Index (O, 0);
          end if;
          return;
       end if;
-      Match (P.all, U, LI, F.Sticky, Caps, Found, Too_Long);
+      --  The units themselves, not a copy: a match runs no script.
+      Match (P.all, H.Units (SF .. SF + SL - 1), LI, F.Sticky, Caps, Found, Too_Long);
       if Too_Long then
          Throw_Range ("Maximum call stack size exceeded (regular expression backtracking)");
          return;
@@ -121,6 +124,10 @@ is
          if Pending then
             return;
          end if;
+      end if;
+      if Only_Test then
+         Res := True_Value;
+         return;
       end if;
       declare
          A      : Object_Id;
@@ -230,7 +237,9 @@ is
                           Groups_V : Value; Rep : Unit_Array) return Unit_Array
    is
       M    : constant Unit_Array := Units (Matched);
-      Src  : constant Unit_Array := Units (S);
+      SF   : constant Natural := H.Strings (S).First;
+      SL   : constant Natural := Length (H.all, S);
+      Src  : Unit_Array renames H.Units (SF .. SF + SL - 1);
       NCap : constant Natural := (if Caps = 0 then 0 else H.Objects (Caps).Length);
       Tail_At : constant Natural := Natural'Min (Src'Length, Position + M'Length);
       Buf  : Unit_Array (1 .. Rep'Length * 2 + 16);
@@ -440,8 +449,8 @@ begin
             if Pending then
                return;
             end if;
-            Exec (O, S, M);
-            R := (if Id = N_RegExp_Exec then M else Bool (M.Kind = Object_Value));
+            Exec (O, S, M, Only_Test => Id = N_RegExp_Test);
+            R := (if Id = N_RegExp_Exec then M else Bool (M.Kind = True_Value.Kind));
          end;
       when N_RegExp_To_String =>
          if This.Kind /= Object_Value then

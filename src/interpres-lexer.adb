@@ -404,6 +404,13 @@ package body Interpres.Lexer with SPARK_Mode is
    --  Punctuators
    ------------------------------------------------------------------------
 
+   --  Each punctuator's first byte and length, so that a punctuator that
+   --  cannot be the one here is passed over without making its text.
+   type Head_Table is array (Real_Punctuator) of Byte;
+   type Width_Table is array (Real_Punctuator) of Positive;
+   Heads  : constant Head_Table  := [for P in Real_Punctuator => Byte (Character'Pos (Spelling (P) (1)))];
+   Widths : constant Width_Table := [for P in Real_Punctuator => Spelling (P)'Length];
+
    --  The longest punctuator spelled at First, if any.
    procedure Scan_Punctuator (S : Text; First : Positive; G : Goal; P : out Punctuator_Kind)
    with Pre  => First <= S'Last,
@@ -420,12 +427,12 @@ package body Interpres.Lexer with SPARK_Mode is
               (if Spelling (R)'Length > Best and then Spells (S, First, R)
                then (R = Question_Dot and then First + 2 <= S'Last and then S (First + 2) in 16#30# .. 16#39#)
                     or else (G = Reg_Exp and then R in Slash | Slash_Assign)));
-         if Spelling (Q)'Length > Best and then Spells (S, First, Q)
+         if Heads (Q) = S (First) and then Widths (Q) > Best and then Spells (S, First, Q)
            and then not (Q = Question_Dot and then First + 2 <= S'Last and then S (First + 2) in 16#30# .. 16#39#)
            and then not (G = Reg_Exp and then Q in Slash | Slash_Assign)
          then
             P := Q;
-            Best := Spelling (Q)'Length;
+            Best := Widths (Q);
          end if;
       end loop;
    end Scan_Punctuator;
@@ -617,7 +624,7 @@ package body Interpres.Lexer with SPARK_Mode is
                if P = None then
                   Give (Invalid, Natural'Min (S'Last, I + Natural'Max (Form_Length (S, I), 1) - 1));
                else
-                  Give (Punctuator, I + Spelling (P)'Length - 1);
+                  Give (Punctuator, I + Widths (P) - 1);
                   T.Punct := P;
                end if;
             end;

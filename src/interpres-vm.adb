@@ -3,6 +3,7 @@ with Ada.Text_IO;
 with Ada.Environment_Variables;
 with Ada.Streams.Stream_IO;
 with Ada.Directories;
+with System.Storage_Elements;
 with Interfaces; use Interfaces;
 with Interpres.AST; use Interpres.AST;
 with Interpres.Parser;
@@ -99,6 +100,7 @@ package body Interpres.VM is
    end record;
    Max_Gens : constant := 2**15;
    type Gen_Array is array (1 .. Max_Gens) of Gen_Rec;
+   pragma Suppress_Initialization (Gen_Array);   --  Make_Coroutine sets each one it gives
    type Gen_List is array (1 .. Max_Gens) of Natural;
    Gens         : Gen_Array;
    Gen_Count    : Natural := 0;
@@ -206,19 +208,32 @@ package body Interpres.VM is
 
    type Big_Access is access Interpres.Bignum.Big;
    Max_Bigs : constant := 2**22;
-   type Big_Table is array (1 .. Max_Bigs) of Big_Access;
+   --  In chunks made as they are needed: a program with few of them does
+   --  not pay for clearing the whole table.
+   Big_Chunk : constant := 2**10;
+   type Big_Table is array (0 .. Big_Chunk - 1) of Big_Access;
    type Big_Table_Access is access Big_Table;
-   Bigs      : constant Big_Table_Access := new Big_Table'(others => null);
+   Bigs      : array (0 .. Max_Bigs / Big_Chunk) of Big_Table_Access := [others => null];
    Big_Count : Natural := 0;
    --  The small ones, made once: -1 .. 16.
    Small_Bigs : array (-1 .. 16) of Natural := [others => 0];
 
-   function Big_Of (V : Value) return Interpres.Bignum.Big is (Bigs (Natural (V.P)).all);
+   function Big_Of (V : Value) return Interpres.Bignum.Big is
+     (Bigs (Natural (V.P) / Big_Chunk) (Natural (V.P) mod Big_Chunk).all);
 
    procedure Out_Of_Memory;
 
+   --  The next number, for B.
+   procedure Add_Big (B : Interpres.Bignum.Big) is
+   begin
+      Big_Count := Big_Count + 1;
+      if Bigs (Big_Count / Big_Chunk) = null then
+         Bigs (Big_Count / Big_Chunk) := new Big_Table'(others => null);
+      end if;
+      Bigs (Big_Count / Big_Chunk) (Big_Count mod Big_Chunk) := new Interpres.Bignum.Big'(B);
+   end Add_Big;
+
    function New_Big (B : Interpres.Bignum.Big) return Value is
-      use Interpres.Bignum;
    begin
       if B.Len <= 1 and then not (B.Neg and then B.Len = 1 and then B.M (1) /= 1)
         and then (B.Len = 0 or else B.M (1) <= 16)
@@ -227,8 +242,7 @@ package body Interpres.VM is
             I : constant Integer := (if B.Len = 0 then 0 elsif B.Neg then -1 else Integer (B.M (1)));
          begin
             if Small_Bigs (I) = 0 and then Big_Count < Max_Bigs then
-               Big_Count := Big_Count + 1;
-               Bigs (Big_Count) := new Big'(B);
+               Add_Big (B);
                Small_Bigs (I) := Big_Count;
             end if;
             if Small_Bigs (I) /= 0 then
@@ -240,8 +254,7 @@ package body Interpres.VM is
          Out_Of_Memory;
          return (BigInt_Value, 1);
       end if;
-      Big_Count := Big_Count + 1;
-      Bigs (Big_Count) := new Big'(B);
+      Add_Big (B);
       return (BigInt_Value, Unsigned_64 (Big_Count));
    end New_Big;
 
@@ -275,8 +288,7 @@ package body Interpres.VM is
    function LF (V : Value) return Long_Float is (To_LF (V.P)) with Inline;
    NaN_Value : constant Value := (Number_Value, Interpres.Doubles.NaN);
 
-   function Int_Value (I : Long_Long_Integer) return Value is
-     ((Number_Value, Interpres.Doubles.From_Integer (I)));
+   function Int_Value (I : Long_Long_Integer) return Value is (Num (Long_Float (I))) with Inline;
 
    function Is_Callable (V : Value) return Boolean is
      (V.Kind = Object_Value and then H.Objects (Oid (V)).Class in Script_Function | Native_Function | Bound_Function);
@@ -292,9 +304,29 @@ package body Interpres.VM is
       return Str (S);
    end New_String;
 
+   --  The strings of one unit below 256, made once.
+   Unit_Strings : array (Code_Unit range 0 .. 255) of String_Id := [others => 0];
+
+   function Unit_String (C : Code_Unit) return String_Id is
+      S : String_Id;
+   begin
+      if C > 255 then
+         Make_String (H.all, Unit_Array'[1 => C], S);
+         return S;
+      end if;
+      if Unit_Strings (C) = 0 then
+         Make_String (H.all, Unit_Array'[1 => C], S);
+         Intern (H.all, S, Unit_Strings (C));
+      end if;
+      return Unit_Strings (C);
+   end Unit_String;
+
    function New_Units (U : Unit_Array) return Value is
       S : String_Id;
    begin
+      if U'Length = 1 then
+         return Str (Unit_String (U (U'First)));
+      end if;
       Make_String (H.all, U, S);
       return Str (S);
    end New_Units;
@@ -308,12 +340,12 @@ package body Interpres.VM is
 
    function Units (S : String_Id) return Unit_Array is
       L : constant Natural := Length (H.all, S);
-      R : Unit_Array (1 .. L);
    begin
-      for K in 1 .. L loop
-         R (K) := H.Units (H.Strings (S).First + K - 1);
-      end loop;
-      return R;
+      return R : Unit_Array (1 .. L) do
+         if L > 0 then
+            R := H.Units (H.Strings (S).First .. H.Strings (S).First + L - 1);
+         end if;
+      end return;
    end Units;
 
    function Number_Text (Bits : Unsigned_64) return String is
@@ -349,6 +381,21 @@ package body Interpres.VM is
          return S;
       end;
    end Number_String;
+
+   --  The atom of a number's text: a property key.
+   function Number_Atom (Bits : Unsigned_64) return Atom is
+      X : constant Long_Float := To_LF (Bits);
+   begin
+      if X >= 0.0 and then X <= 1023.0 then
+         declare
+            A : Atom;
+         begin
+            Intern (H.all, Number_String (Bits), A);
+            return A;
+         end;
+      end if;
+      return Atom_Of (Number_Text (Bits));
+   end Number_Atom;
 
    --  The array index a key names, or -1.
    function Index_Of_String (S : String_Id) return Long_Long_Integer is
@@ -1117,13 +1164,25 @@ package body Interpres.VM is
       if V.Kind = String_Value and then H.Strings (Sid (V)).Interned then
          A := Sid (V);
          return;
+      elsif V.Kind = Number_Value then
+         A := Number_Atom (V.P);
+         return;
       end if;
       To_String (V, S);
       Intern (H.all, S, A);
    end To_Key;
 
-   function Int32 (V : Value) return Integer_32 is
-     (Interpres.Doubles.To_Int32 (V.P)) with Inline;
+   function To_Signed is new Ada.Unchecked_Conversion (Unsigned_32, Integer_32);
+   function To_Word is new Ada.Unchecked_Conversion (Long_Long_Integer, Unsigned_64);
+
+   --  ToInt32 of the number whose bits are P: by the machine's conversion
+   --  when it fits a 64-bit integer, else on the bits.
+   function Word_Of (P : Unsigned_64) return Unsigned_32 is
+     (if To_LF (P) > -2.0**62 and then To_LF (P) < 2.0**62
+      then Unsigned_32 (To_Word (Long_Long_Integer (Long_Float'Truncation (To_LF (P)))) and 16#FFFF_FFFF#)
+      else Interpres.Doubles.To_Uint32 (P)) with Inline;
+
+   function Int32 (V : Value) return Integer_32 is (To_Signed (Word_Of (V.P))) with Inline;
 
    procedure To_Int32 (V : Value; R : out Integer_32) is
       N : Value;
@@ -1132,7 +1191,7 @@ package body Interpres.VM is
          R := Int32 (V);
       else
          To_Number (V, N);
-         R := Interpres.Doubles.To_Int32 (N.P);
+         R := Int32 (N);
       end if;
    end To_Int32;
 
@@ -1711,13 +1770,11 @@ package body Interpres.VM is
    ------------------------------------------------------------------------
 
    function Value_Hash (V : Value) return Unsigned_32 is
-      R : Unsigned_32 := 2_166_136_261;
+      R : Unsigned_32;
    begin
       case V.Kind is
          when String_Value =>
-            for K in 1 .. Length (H.all, Sid (V)) loop
-               R := (R xor Unsigned_32 (Unit (H.all, Sid (V), K))) * 16_777_619;
-            end loop;
+            Hash_String (H.all, Sid (V), R);
             return R;
          when BigInt_Value =>
             return Unsigned_32 (Interpres.Bignum.Hash (Big_Of (V)) and 16#FFFF_FFFF#);
@@ -2131,9 +2188,6 @@ package body Interpres.VM is
                            Out_Of_Memory;
                            return;
                         end if;
-                        for K in 0 .. Info.Ctx_Slots - 1 loop
-                           H.Slots (H.Contexts (C).Slots + K) := Undefined_Value;
-                        end loop;
                         Ctx := C;
                      end;
                   end if;
@@ -2176,6 +2230,46 @@ package body Interpres.VM is
                   end if;
                end;
             when Native_Function =>
+               --  f.call (this, a1 ..) and f.apply (this, [a1 ..]): the values
+               --  are moved into place and f called from here, so it runs in
+               --  the same dispatch loop.
+               if X.Native = Native_Id'Pos (N_Function_Call) and then not Construct
+                 and then Is_Callable (Stack (F_At + 1))
+               then
+                  Stack (F_At) := Stack (F_At + 1);
+                  for K in 1 .. Argc loop
+                     Stack (F_At + K) := Stack (F_At + K + 1);
+                  end loop;
+                  if Argc = 0 then
+                     Stack (F_At + 1) := Undefined_Value;
+                  end if;
+                  Sp := F_At + 1 + Natural'Max (Argc, 1) - 1;
+                  Start_Call (F_At, Natural'Max (Argc, 1) - 1, False, Undefined_Value, Entered);
+                  return;
+               elsif X.Native = Native_Id'Pos (N_Function_Apply) and then not Construct and then Argc >= 2
+                 and then Is_Callable (Stack (F_At + 1)) and then Stack (F_At + 3).Kind = Object_Value
+                 and then H.Objects (Oid (Stack (F_At + 3))).Class = Array_Object
+                 and then not H.Objects (Oid (Stack (F_At + 3))).Index_Props
+                 and then H.Objects (Oid (Stack (F_At + 3))).Proto = Array_Proto
+                 and then H.Objects (Oid (Stack (F_At + 3))).Length < Max_Stack - F_At - 66
+               then
+                  declare
+                     A : constant Object_Id := Oid (Stack (F_At + 3));
+                     N : constant Natural := H.Objects (A).Length;
+                  begin
+                     Stack (F_At) := Stack (F_At + 1);
+                     Stack (F_At + 1) := Stack (F_At + 2);
+                     for K in 0 .. N - 1 loop
+                        Stack (F_At + 2 + K) := Element (H.all, A, K);
+                        if Stack (F_At + 2 + K).Kind = Empty then
+                           Stack (F_At + 2 + K) := Undefined_Value;
+                        end if;
+                     end loop;
+                     Sp := F_At + 1 + N;
+                     Start_Call (F_At, N, False, Undefined_Value, Entered);
+                  end;
+                  return;
+               end if;
                declare
                   R : Value;
                begin
@@ -2931,12 +3025,172 @@ package body Interpres.VM is
    function Find_Module (Spec : String; From : Natural) return Natural is
      (Module_Index (Resolve_Path (Spec, From)));
 
+   --  Key is a property that objects of O's class have without a slot for it.
+   function Is_Special (O : Object_Id; Key : Atom) return Boolean is
+     (case H.Objects (O).Class is
+         when Ordinary => False,
+         when Array_Object | Arguments_Object | String_Object => Key = A_Length,
+         when Script_Function | Native_Function | Bound_Function =>
+           Key = A_Length or else Key = A_Name or else Key = A_Prototype,
+         when others => False);
+
+   --  The slot behind a module namespace's getter G, through re-exports
+   --  (export from): 0 when it is not one of those. Neither the getters nor
+   --  the slots change once the module is linked.
+   function Binding_Slot (G : Object_Id) return Slot_Index is
+      F : Object_Id := G;
+   begin
+      for Hop in 1 .. 64 loop
+         if F = 0 or else H.Objects (F).Class /= Native_Function then
+            return 0;
+         elsif H.Objects (F).Native = Native_Id'Pos (N_Binding_Get) then
+            return H.Contexts (H.Objects (F).Context).Slots + Natural (LF (H.Objects (F).This_Value));
+         elsif H.Objects (F).Native /= Native_Id'Pos (N_Export_Get) then
+            return 0;
+         end if;
+         declare
+            Slot : Slot_Index;
+            E    : Shape_Id;
+         begin
+            Find_Own (H.all, H.Objects (F).Target, Sid (H.Objects (F).This_Value), Slot, E);
+            if Slot = 0 or else not H.Shapes (E).Accessor or else H.Shapes (E).Configurable
+              or else H.Slots (Slot).Kind = Empty
+            then
+               return 0;
+            end if;
+            F := H.Objects (Oid (H.Slots (Slot))).Target;
+         end;
+      end loop;
+      return 0;
+   end Binding_Slot;
+
+   --  V's property Key the general way, remembered in Cc when it is plain
+   --  data: V's own, or along its prototype chain.
+   procedure Get_Caching (V : Value; Key : Atom; Cc : in out Cache; R : out Value) is
+      Slot : Slot_Index;
+      E    : Shape_Id;
+   begin
+      if V.Kind = String_Value and then Key /= A_Length then
+         Find_Own (H.all, String_Proto, Key, Slot, E);
+         if Slot /= 0 and then not H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty
+           and then Index_Of_String (Key) < 0
+         then
+            --  From here on a change of String.prototype moves the epoch.
+            declare
+               Ignored : Shape_Id;
+            begin
+               Root (H.all, String_Proto, Ignored);
+            end;
+            R := H.Slots (Slot);
+            Cc := (Shape => 0, Place => In_String_Proto, Holder => String_Proto, Slot => H.Shapes (E).Slot,
+                   Epoch => H.Proto_Epoch, others => <>);
+         else
+            Get (V, Key, R);
+         end if;
+         return;
+      elsif V.Kind /= Object_Value then
+         Get (V, Key, R);
+         return;
+      end if;
+      declare
+         O : constant Object_Id := Oid (V);
+         X : Object renames H.Objects (O);
+         P : Object_Id;
+      begin
+         Find_Own (H.all, O, Key, Slot, E);
+         if Slot /= 0 then
+            if not H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty then
+               R := H.Slots (Slot);
+               Cc := (Shape => X.Shape, Place => In_Own, Holder => 0, Slot => H.Shapes (E).Slot, others => <>);
+               return;
+            elsif H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty
+              and then not H.Shapes (E).Configurable
+            then
+               declare
+                  B : constant Slot_Index := Binding_Slot (H.Objects (Oid (H.Slots (Slot))).Target);
+               begin
+                  if B /= 0 and then H.Slots (B).Kind /= Empty then
+                     R := H.Slots (B);
+                     Cc := (Shape => X.Shape, Place => In_Binding, Holder => O, Slot => B, others => <>);
+                     return;
+                  end if;
+               end;
+            end if;
+         elsif not Is_Special (O, Key) then
+            --  A function's length, name and prototype are not cached even on
+            --  an object that is none: one may have the same shape.
+            P := (if Key = A_Length or else Key = A_Name or else Key = A_Prototype
+                    or else Index_Of_String (Key) >= 0 then 0 else X.Proto);
+            while P /= 0 and then not Is_Special (P, Key) loop
+               Find_Own (H.all, P, Key, Slot, E);
+               if Slot /= 0 then
+                  if not H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty then
+                     R := H.Slots (Slot);
+                     Cc := (Shape => X.Shape, Place => In_Proto, Holder => P, Slot => H.Shapes (E).Slot,
+                            Epoch => H.Proto_Epoch, others => <>);
+                     return;
+                  end if;
+                  exit;
+               end if;
+               P := H.Objects (P).Proto;
+            end loop;
+         end if;
+         Get_From (O, Key, V, R);
+      end;
+   end Get_Caching;
+
+   --  Target.Key := V, and the cache filled when that only writes a slot, or
+   --  only adds one.
+   procedure Set_Caching (Target : Value; Key : Atom; V : Value; Strict : Boolean; Cc : in out Cache) is
+   begin
+      if Target.Kind = Object_Value and then H.Objects (Oid (Target)).Class in Ordinary | Script_Function then
+         declare
+            O    : constant Object_Id := Oid (Target);
+            X    : Object renames H.Objects (O);
+            Old  : constant Shape_Id := X.Shape;
+            Slot : Slot_Index;
+            E    : Shape_Id;
+            P    : Object_Id;
+         begin
+            Find_Own (H.all, O, Key, Slot, E);
+            if Slot /= 0 and then not H.Shapes (E).Accessor and then H.Shapes (E).Writable then
+               H.Slots (Slot) := V;
+               Cc.Shape := Old;
+               Cc.Slot := H.Shapes (E).Slot;
+               return;
+            end if;
+            Set (Target, Key, V, Strict);
+            if Slot = 0 and then not Pending and then X.Class = Ordinary and then X.Shape /= Old
+              and then H.Shapes (X.Shape).Parent = Old and then H.Shapes (X.Shape).Key = Key
+              and then H.Shapes (X.Shape).Enumerable and then H.Shapes (X.Shape).Writable
+              and then H.Shapes (X.Shape).Configurable and then not H.Shapes (X.Shape).Accessor
+            then
+               P := X.Proto;
+               while P /= 0 loop
+                  Find_Own (H.all, P, Key, Slot, E);
+                  if Slot /= 0 and then (H.Shapes (E).Accessor or else not H.Shapes (E).Writable) then
+                     return;
+                  end if;
+                  P := H.Objects (P).Proto;
+               end loop;
+               Cc.Add_Shape := Old;
+               Cc.Next := X.Shape;
+               Cc.Epoch := H.Proto_Epoch;
+            end if;
+         end;
+      else
+         Set (Target, Key, V, Strict);
+      end if;
+   end Set_Caching;
+
    procedure Step (I : Instruction; Entry_Fr : Natural; Leave : out Boolean) is
    begin
       Leave := False;
       case I.Code is
          when Nop | Debugger =>
             null;
+         when Load_Two_Locals | Put_Load_Local | Clear_Local | Load_Local_Number | Inc_Local | Load_Checked_Ctx =>
+            null;   --  the loop below does these itself, always
          when Pop =>
             Sp := Sp - 1;
          when Dup =>
@@ -3102,9 +3356,6 @@ package body Interpres.VM is
                if C = 0 then
                   Out_Of_Memory;
                else
-                  for K in 0 .. I.A - 1 loop
-                     H.Slots (H.Contexts (C).Slots + K) := Undefined_Value;
-                  end loop;
                   Ctx := C;
                end if;
             end;
@@ -3186,70 +3437,9 @@ package body Interpres.VM is
             end;
          when Get_Named | Get_Named_Keep =>
             declare
-               V  : constant Value := Stack (Sp);
-               R  : Value := Empty_Value;
+               R : Value;
             begin
-               if V.Kind = Object_Value then
-                  declare
-                     O  : constant Object_Id := Oid (V);
-                     X  : Object renames H.Objects (O);
-                     Cc : Cache renames Caches (I.C);
-                  begin
-                     if Cc.Shape = X.Shape then
-                        if Cc.Holder = 0 then
-                           R := H.Slots (X.Slots + Cc.Slot);
-                        elsif H.Objects (Cc.Holder).Shape = Cc.Holder_Shape then
-                           R := H.Slots (H.Objects (Cc.Holder).Slots + Cc.Slot);
-                        end if;
-                     end if;
-                     if R.Kind = Empty then
-                        --  The slow way, and the cache filled when the
-                        --  property is data, own or the prototype's.
-                        declare
-                           Slot : Slot_Index;
-                           E    : Shape_Id;
-                        begin
-                           Find_Own (H.all, O, I.A, Slot, E);
-                           if Slot /= 0 and then not H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty
-                           then
-                              R := H.Slots (Slot);
-                              Cc := (Shape => X.Shape, Holder => 0, Holder_Shape => 0,
-                                     Slot => H.Shapes (E).Slot);
-                           elsif Slot = 0 and then X.Class = Ordinary and then X.Proto /= 0 then
-                              Find_Own (H.all, X.Proto, I.A, Slot, E);
-                              if Slot /= 0 and then not H.Shapes (E).Accessor
-                                and then H.Slots (Slot).Kind /= Empty
-                              then
-                                 R := H.Slots (Slot);
-                                 Cc := (Shape => X.Shape, Holder => X.Proto,
-                                        Holder_Shape => H.Objects (X.Proto).Shape, Slot => H.Shapes (E).Slot);
-                              else
-                                 Get_From (O, I.A, V, R);
-                              end if;
-                           elsif X.Class = Array_Object and then X.Proto = Array_Proto and then I.A /= A_Length
-                             and then Slot = 0
-                           then
-                              --  An array's method: cache on the prototype.
-                              Find_Own (H.all, Array_Proto, I.A, Slot, E);
-                              if Slot /= 0 and then not H.Shapes (E).Accessor
-                                and then H.Slots (Slot).Kind /= Empty
-                              then
-                                 R := H.Slots (Slot);
-                                 Cc := (Shape => X.Shape, Holder => Array_Proto,
-                                        Holder_Shape => H.Objects (Array_Proto).Shape,
-                                        Slot => H.Shapes (E).Slot);
-                              else
-                                 Get_From (O, I.A, V, R);
-                              end if;
-                           else
-                              Get_From (O, I.A, V, R);
-                           end if;
-                        end;
-                     end if;
-                  end;
-               else
-                  Get (V, I.A, R);
-               end if;
+               Get_Caching (Stack (Sp), I.A, Caches (I.C), R);
                if I.Code = Get_Named_Keep then
                   Sp := Sp + 1;
                end if;
@@ -3257,38 +3447,9 @@ package body Interpres.VM is
             end;
          when Set_Named =>
             declare
-               Target : constant Value := Stack (Sp - 1);
-               V      : constant Value := Stack (Sp);
-               Done   : Boolean := False;
+               V : constant Value := Stack (Sp);
             begin
-               if Target.Kind = Object_Value then
-                  declare
-                     O  : constant Object_Id := Oid (Target);
-                     X  : Object renames H.Objects (O);
-                     Cc : Cache renames Caches (I.C);
-                  begin
-                     if Cc.Shape = X.Shape and then Cc.Holder = 0 then
-                        H.Slots (X.Slots + Cc.Slot) := V;
-                        Done := True;
-                     elsif X.Class in Ordinary | Script_Function then
-                        declare
-                           Slot : Slot_Index;
-                           E    : Shape_Id;
-                        begin
-                           Find_Own (H.all, O, I.A, Slot, E);
-                           if Slot /= 0 and then not H.Shapes (E).Accessor and then H.Shapes (E).Writable then
-                              H.Slots (Slot) := V;
-                              Cc := (Shape => X.Shape, Holder => 0, Holder_Shape => 0,
-                                     Slot => H.Shapes (E).Slot);
-                              Done := True;
-                           end if;
-                        end;
-                     end if;
-                  end;
-               end if;
-               if not Done then
-                  Set (Target, I.A, V, I.B = 1);
-               end if;
+               Set_Caching (Stack (Sp - 1), I.A, V, I.B = 1, Caches (I.C));
                Sp := Sp - 1;
                Stack (Sp) := V;
             end;
@@ -3316,7 +3477,7 @@ package body Interpres.VM is
                      if X >= 0.0 and then X < Long_Float (Length (H.all, Sid (V)))
                        and then X = Long_Float'Floor (X)
                      then
-                        R := New_Units ([1 => Unit (H.all, Sid (V), Natural (X) + 1)]);
+                        R := Str (Unit_String (Unit (H.all, Sid (V), Natural (X) + 1)));
                      else
                         R := Undefined_Value;
                      end if;
@@ -3389,8 +3550,18 @@ package body Interpres.VM is
                Stack (Sp) := V;
             end;
          when Define_Named =>
-            Put (Oid (Stack (Sp - 1)), I.A, Stack (Sp), Enumerable => I.B /= 1);
-            Sp := Sp - 1;
+            declare
+               O   : constant Object_Id := Oid (Stack (Sp - 1));
+               Old : constant Shape_Id := H.Objects (O).Shape;
+            begin
+               Put (O, I.A, Stack (Sp), Enumerable => I.B /= 1);
+               if I.C /= 0 and then H.Objects (O).Shape /= Old and then H.Shapes (H.Objects (O).Shape).Parent = Old
+               then
+                  Caches (I.C).Add_Shape := Old;
+                  Caches (I.C).Next := H.Objects (O).Shape;
+               end if;
+               Sp := Sp - 1;
+            end;
          when Define_Keyed =>
             declare
                A : Atom;
@@ -3651,7 +3822,7 @@ package body Interpres.VM is
                         X : constant Long_Float := LF (A);
                         Y : constant Long_Float := LF (B);
                      begin
-                        if X >= 0.0 and then Y > 0.0 and then X < 2.0**31 and then Y < 2.0**31
+                        if A.P < 2**63 and then Y > 0.0 and then X < 2.0**31 and then Y < 2.0**31
                           and then X = Long_Float'Floor (X) and then Y = Long_Float'Floor (Y)
                         then
                            Stack (Sp) := Num (Long_Float (Long_Long_Integer (X) mod Long_Long_Integer (Y)));
@@ -4342,14 +4513,112 @@ package body Interpres.VM is
    end Step;
 
    procedure Execute (Entry_Fr : Natural; Floor0 : Integer := -1) is
-      Floor : constant Natural := (if Floor0 < 0 then Handler_Top else Floor0);
-      Code  : Code_Pool renames Pg.Code;
+      --  Copied for the loop: they do not change while it runs.
+      H      : constant Store_Access := VM.H;
+      Caches : constant Cache_Access := VM.Caches;
+      Floor  : constant Natural := (if Floor0 < 0 then Handler_Top else Floor0);
+      Code   : Code_Pool renames Pg.Code;
       Consts : Constant_Pool renames Pg.Consts;
       L_PC   : Natural := PC;
       L_Sp   : Natural := Sp;
       L_Base : Natural := Base;
       Slow   : Boolean;
       Leave  : Boolean;
+
+      --  To := From a field at a time. A value is often read again just
+      --  after it is written, as a kind and a payload: written and read at
+      --  the same widths, it comes straight from the store buffer.
+      procedure Copy (To : out Value; From : Value) with Inline_Always;
+      procedure Copy (To : out Value; From : Value) is
+      begin
+         To.Kind := From.Kind;
+         To.P := From.P;
+      end Copy;
+      procedure Push_Copy (From : Value) with Inline_Always;
+      procedure Push_Copy (From : Value) is
+      begin
+         L_Sp := L_Sp + 1;
+         Copy (Stack (L_Sp), From);
+      end Push_Copy;
+      procedure Set_Bool (To : out Value; B : Boolean) with Inline_Always;
+      procedure Set_Bool (To : out Value; B : Boolean) is
+      begin
+         To.Kind := Boolean_Value;
+         To.P := Boolean'Pos (B);
+      end Set_Bool;
+      procedure Set_Num (To : out Value; X : Long_Float) with Inline_Always;
+      procedure Set_Num (To : out Value; X : Long_Float) is
+      begin
+         To.Kind := Number_Value;
+         To.P := To_Bits (X);
+      end Set_Num;
+      --  The truth of V, which is not an object for the quick kinds.
+      function Truth (V : Value) return Boolean is
+        (case V.Kind is
+            when Boolean_Value => V.P /= 0,
+            when Object_Value => True,
+            when Undefined | Null_Kind => False,
+            when others => To_Boolean (V)) with Inline_Always;
+
+      --  B is what the instruction leaves on the stack (its operands
+      --  already taken off). When a conditional jump on it comes next, it
+      --  is made here.
+      procedure Answer (B : Boolean) with Inline_Always;
+      procedure Answer (B : Boolean) is
+      begin
+         if Code (L_PC).Code = Jump_If_False then
+            L_PC := (if B then L_PC + 1 else Code (L_PC).A);
+         else
+            L_Sp := L_Sp + 1;
+            Set_Bool (Stack (L_Sp), B);
+         end if;
+      end Answer;
+
+      --  One copy of these for each operator, so the operator is chosen by
+      --  the dispatch alone.
+      procedure Arithmetic (O : Op) with Inline_Always;
+      procedure Arithmetic (O : Op) is
+         A : Value renames Stack (L_Sp - 1);
+         B : Value renames Stack (L_Sp);
+      begin
+         if A.Kind = Number_Value and then B.Kind = Number_Value then
+            A.P := To_Bits ((case O is
+                                when Add => To_LF (A.P) + To_LF (B.P),
+                                when Sub => To_LF (A.P) - To_LF (B.P),
+                                when others => To_LF (A.P) * To_LF (B.P)));
+            L_Sp := L_Sp - 1;
+         else
+            Slow := True;
+         end if;
+      end Arithmetic;
+
+      procedure Compare (O : Op) with Inline_Always;
+      procedure Compare (O : Op) is
+         A : Value renames Stack (L_Sp - 1);
+         B : Value renames Stack (L_Sp);
+      begin
+         if A.Kind = Number_Value and then B.Kind = Number_Value then
+            declare
+               X : constant Long_Float := To_LF (A.P);
+               Y : constant Long_Float := To_LF (B.P);
+            begin
+               L_Sp := L_Sp - 2;
+               Answer ((case O is
+                           when Lt => X < Y, when Gt => X > Y, when Le => X <= Y, when Ge => X >= Y,
+                           when Strict_Eq => X = Y, when others => X /= Y));
+            end;
+         elsif O in Strict_Eq | Strict_Ne and then B.Kind /= BigInt_Value
+           and then (A.P = B.P or else A.Kind /= String_Value or else B.Kind /= String_Value)
+           and then A.Kind /= Empty and then B.Kind /= Empty
+         then
+            --  The same kind and payload, or not equal at all: only two
+            --  strings (or BigInts) need a closer look.
+            L_Sp := L_Sp - 2;
+            Answer ((A.Kind = B.Kind and then A.P = B.P) = (O = Strict_Eq));
+         else
+            Slow := True;
+         end if;
+      end Compare;
    begin
       loop
          declare
@@ -4363,37 +4632,48 @@ package body Interpres.VM is
                when Pop =>
                   L_Sp := L_Sp - 1;
                when Dup =>
-                  Stack (L_Sp + 1) := Stack (L_Sp);
-                  L_Sp := L_Sp + 1;
+                  Push_Copy (Stack (L_Sp));
                when Swap =>
                   declare
                      T : constant Value := Stack (L_Sp);
                   begin
-                     Stack (L_Sp) := Stack (L_Sp - 1);
-                     Stack (L_Sp - 1) := T;
+                     Copy (Stack (L_Sp), Stack (L_Sp - 1));
+                     Copy (Stack (L_Sp - 1), T);
+                  end;
+               when Dup2 =>
+                  Copy (Stack (L_Sp + 1), Stack (L_Sp - 1));
+                  Copy (Stack (L_Sp + 2), Stack (L_Sp));
+                  L_Sp := L_Sp + 2;
+               when Rot3 =>
+                  declare
+                     T : constant Value := Stack (L_Sp);
+                  begin
+                     Copy (Stack (L_Sp), Stack (L_Sp - 1));
+                     Copy (Stack (L_Sp - 1), Stack (L_Sp - 2));
+                     Copy (Stack (L_Sp - 2), T);
                   end;
                when Push_Undefined =>
-                  L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := Undefined_Value;
+                  Push_Copy (Undefined_Value);
+               when Push_Null =>
+                  Push_Copy (Null_Value);
+               when Push_Empty =>
+                  Push_Copy (Empty_Value);
                when Push_True =>
-                  L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := True_Value;
+                  Push_Copy (True_Value);
                when Push_False =>
-                  L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := False_Value;
+                  Push_Copy (False_Value);
                when Push_Number =>
                   L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := (Number_Value, Consts (I.A));
+                  Stack (L_Sp).Kind := Number_Value;
+                  Stack (L_Sp).P := Consts (I.A);
                when Push_String =>
-                  L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := Str (I.A);
+                  Push_Copy (Str (I.A));
                when Load_Local =>
-                  L_Sp := L_Sp + 1;
-                  Stack (L_Sp) := Stack (L_Base + I.A);
+                  Push_Copy (Stack (L_Base + I.A));
                when Store_Local =>
-                  Stack (L_Base + I.A) := Stack (L_Sp);
+                  Copy (Stack (L_Base + I.A), Stack (L_Sp));
                when Put_Local =>
-                  Stack (L_Base + I.A) := Stack (L_Sp);
+                  Copy (Stack (L_Base + I.A), Stack (L_Sp));
                   L_Sp := L_Sp - 1;
                when Load_Ctx =>
                   declare
@@ -4402,8 +4682,7 @@ package body Interpres.VM is
                      for K in 1 .. I.A loop
                         C := H.Contexts (C).Parent;
                      end loop;
-                     L_Sp := L_Sp + 1;
-                     Stack (L_Sp) := H.Slots (H.Contexts (C).Slots + I.B);
+                     Push_Copy (H.Slots (H.Contexts (C).Slots + I.B));
                   end;
                when Store_Ctx =>
                   declare
@@ -4412,35 +4691,88 @@ package body Interpres.VM is
                      for K in 1 .. I.A loop
                         C := H.Contexts (C).Parent;
                      end loop;
-                     H.Slots (H.Contexts (C).Slots + I.B) := Stack (L_Sp);
+                     Copy (H.Slots (H.Contexts (C).Slots + I.B), Stack (L_Sp));
                   end;
-               when Add | Sub | Mul | Lt | Gt | Le | Ge | Strict_Eq | Strict_Ne =>
+               when Check_Local | Check_Ctx =>
+                  Slow := Stack (L_Sp).Kind = Empty;
+               when Load_This =>
+                  if Frames (Fr).This.Kind = Empty then
+                     Slow := True;
+                  else
+                     Push_Copy (Frames (Fr).This);
+                  end if;
+               when Pop_Context =>
+                  Ctx := H.Contexts (Ctx).Parent;
+               when Add =>
+                  Arithmetic (Add);
+               when Sub =>
+                  Arithmetic (Sub);
+               when Mul =>
+                  Arithmetic (Mul);
+               when Lt =>
+                  Compare (Lt);
+               when Gt =>
+                  Compare (Gt);
+               when Le =>
+                  Compare (Le);
+               when Ge =>
+                  Compare (Ge);
+               when Strict_Eq =>
+                  Compare (Strict_Eq);
+               when Strict_Ne =>
+                  Compare (Strict_Ne);
+               when Eq | Ne =>
+                  declare
+                     A : Value renames Stack (L_Sp - 1);
+                     B : Value renames Stack (L_Sp);
+                  begin
+                     if A.Kind = Number_Value and then B.Kind = Number_Value then
+                        L_Sp := L_Sp - 2;
+                        Answer ((To_LF (A.P) = To_LF (B.P)) = (I.Code = Eq));
+                     elsif B.Kind in Undefined | Null_Kind then
+                        L_Sp := L_Sp - 2;
+                        Answer ((A.Kind in Undefined | Null_Kind | Empty) = (I.Code = Eq));
+                     else
+                        Slow := True;
+                     end if;
+                  end;
+               when Shl | Sar | Shr | Bit_And | Bit_Or | Bit_Xor =>
                   declare
                      A : Value renames Stack (L_Sp - 1);
                      B : Value renames Stack (L_Sp);
                   begin
                      if A.Kind = Number_Value and then B.Kind = Number_Value then
                         declare
-                           X : constant Long_Float := To_LF (A.P);
-                           Y : constant Long_Float := To_LF (B.P);
+                           UA : constant Unsigned_32 := Word_Of (A.P);
+                           UB : constant Unsigned_32 := Word_Of (B.P);
+                           N  : constant Natural := Natural (UB and 31);
                         begin
-                           case I.Code is
-                              when Add => A.P := To_Bits (X + Y);
-                              when Sub => A.P := To_Bits (X - Y);
-                              when Mul => A.P := To_Bits (X * Y);
-                              when Lt => A := Bool (X < Y);
-                              when Gt => A := Bool (X > Y);
-                              when Le => A := Bool (X <= Y);
-                              when Ge => A := Bool (X >= Y);
-                              when Strict_Eq => A := Bool (X = Y);
-                              when others => A := Bool (X /= Y);
-                           end case;
+                           if I.Code = Shr then
+                              A.P := To_Bits (Long_Float (Shift_Right (UA, N)));
+                           else
+                              A.P := To_Bits (Long_Float (To_Signed
+                                (case I.Code is
+                                    when Shl => Shift_Left (UA, N),
+                                    when Sar => Shift_Right_Arithmetic (UA, N),
+                                    when Bit_And => UA and UB,
+                                    when Bit_Or => UA or UB,
+                                    when others => UA xor UB)));
+                           end if;
                         end;
                         L_Sp := L_Sp - 1;
                      else
                         Slow := True;
                      end if;
                   end;
+               when Op_Not =>
+                  L_Sp := L_Sp - 1;
+                  Answer (not Truth (Stack (L_Sp + 1)));
+               when Neg =>
+                  if Stack (L_Sp).Kind = Number_Value then
+                     Stack (L_Sp).P := Stack (L_Sp).P xor 2**63;
+                  else
+                     Slow := True;
+                  end if;
                when Div | Modulo =>
                   declare
                      A : Value renames Stack (L_Sp - 1);
@@ -4458,7 +4790,7 @@ package body Interpres.VM is
                                  L_Sp := L_Sp - 1;
                                  Slow := False;
                               end if;
-                           elsif X >= 0.0 and then Y > 0.0 and then X < 2.0**53 and then Y < 2.0**53 then
+                           elsif A.P < 2**63 and then Y > 0.0 and then X < 2.0**53 and then Y < 2.0**53 then
                               declare
                                  XI : constant Long_Long_Integer := Long_Long_Integer (Long_Float'Truncation (X));
                                  YI : constant Long_Long_Integer := Long_Long_Integer (Long_Float'Truncation (Y));
@@ -4473,6 +4805,42 @@ package body Interpres.VM is
                         end;
                      end if;
                   end;
+               when Load_Two_Locals =>
+                  Push_Copy (Stack (L_Base + I.A));
+                  Push_Copy (Stack (L_Base + Code (L_PC).A));
+                  L_PC := L_PC + 1;
+               when Put_Load_Local =>
+                  Copy (Stack (L_Base + I.A), Stack (L_Sp));
+                  Copy (Stack (L_Sp), Stack (L_Base + Code (L_PC).A));
+                  L_PC := L_PC + 1;
+               when Clear_Local =>
+                  Copy (Stack (L_Base + I.A), Empty_Value);
+                  L_PC := L_PC + 1;
+               when Load_Local_Number =>
+                  Push_Copy (Stack (L_Base + I.A));
+                  L_Sp := L_Sp + 1;
+                  Stack (L_Sp).Kind := Number_Value;
+                  Stack (L_Sp).P := Consts (Code (L_PC).A);
+                  L_PC := L_PC + 1;
+               when Inc_Local =>
+                  if Stack (L_Base + I.A).Kind = Number_Value then
+                     Stack (L_Base + I.A).P := To_Bits (To_LF (Stack (L_Base + I.A).P) + 1.0);
+                     L_PC := L_PC + 2;
+                  else
+                     Push_Copy (Stack (L_Base + I.A));   --  then the Inc and the Put_Local, as written
+                  end if;
+               when Load_Checked_Ctx =>
+                  declare
+                     C : Context_Id := Ctx;
+                  begin
+                     for K in 1 .. I.A loop
+                        C := H.Contexts (C).Parent;
+                     end loop;
+                     Push_Copy (H.Slots (H.Contexts (C).Slots + I.B));
+                     if Stack (L_Sp).Kind /= Empty then
+                        L_PC := L_PC + 1;                --  the Check_Ctx has nothing to say
+                     end if;
+                  end;
                when Inc | Dec =>
                   if Stack (L_Sp).Kind = Number_Value then
                      Stack (L_Sp).P := To_Bits (To_LF (Stack (L_Sp).P) + (if I.Code = Inc then 1.0 else -1.0));
@@ -4483,16 +4851,40 @@ package body Interpres.VM is
                   Slow := Stack (L_Sp).Kind /= Number_Value;
                when Jump =>
                   L_PC := I.A;
-               when Jump_If_False | Jump_If_True =>
-                  declare
-                     V : Value renames Stack (L_Sp);
-                     T : constant Boolean := (if V.Kind = Boolean_Value then V.P /= 0 else To_Boolean (V));
-                  begin
+               when Jump_If_False =>
+                  L_Sp := L_Sp - 1;
+                  if not Truth (Stack (L_Sp + 1)) then
+                     L_PC := I.A;
+                  end if;
+               when Jump_If_True =>
+                  L_Sp := L_Sp - 1;
+                  if Truth (Stack (L_Sp + 1)) then
+                     L_PC := I.A;
+                  end if;
+               when Jump_If_False_Keep | Jump_If_True_Keep =>
+                  if Truth (Stack (L_Sp)) = (I.Code = Jump_If_True_Keep) then
+                     L_PC := I.A;
+                  else
                      L_Sp := L_Sp - 1;
-                     if T = (I.Code = Jump_If_True) then
-                        L_PC := I.A;
-                     end if;
-                  end;
+                  end if;
+               when Jump_If_Not_Nullish_Keep =>
+                  if Stack (L_Sp).Kind in Undefined | Null_Kind | Empty then
+                     L_Sp := L_Sp - 1;
+                  else
+                     L_PC := I.A;
+                  end if;
+               when Jump_If_Nullish =>
+                  if Stack (L_Sp).Kind in Undefined | Null_Kind | Empty then
+                     L_Sp := L_Sp - I.C;
+                     Copy (Stack (L_Sp), Undefined_Value);
+                     L_PC := I.A;
+                  end if;
+               when Jump_If_Not_Empty =>
+                  if Stack (L_Sp).Kind in Undefined | Empty then
+                     L_Sp := L_Sp - 1;
+                  else
+                     L_PC := I.A;
+                  end if;
                when Load_Global =>
                   declare
                      Cc : Cache renames Caches (I.C);
@@ -4500,38 +4892,63 @@ package body Interpres.VM is
                   begin
                      if Cc.Shape = G.Shape and then Cc.Shape /= 0 and then H.Slots (G.Slots + Cc.Slot).Kind /= Empty
                      then
-                        L_Sp := L_Sp + 1;
-                        Stack (L_Sp) := H.Slots (G.Slots + Cc.Slot);
+                        Push_Copy (H.Slots (G.Slots + Cc.Slot));
                      else
                         Slow := True;
                      end if;
                   end;
                when Get_Named | Get_Named_Keep =>
                   declare
-                     V : constant Value := Stack (L_Sp);
+                     V  : constant Value := Stack (L_Sp);
+                     Cc : Cache renames Caches (I.C);
+                     At_Slot : Slot_Index := 0;     --  where the value is, when the cache knows
+                     Is_Length : Boolean := False;
+                     Len : Natural := 0;
                   begin
-                     Slow := True;
                      if V.Kind = Object_Value then
                         declare
-                           X  : Object renames H.Objects (Oid (V));
-                           Cc : Cache renames Caches (I.C);
-                           R  : Value := Empty_Value;
+                           X : Object renames H.Objects (Oid (V));
                         begin
                            if Cc.Shape = X.Shape then
-                              if Cc.Holder = 0 then
-                                 R := H.Slots (X.Slots + Cc.Slot);
-                              elsif H.Objects (Cc.Holder).Shape = Cc.Holder_Shape then
-                                 R := H.Slots (H.Objects (Cc.Holder).Slots + Cc.Slot);
-                              end if;
-                              if R.Kind /= Empty then
-                                 if I.Code = Get_Named_Keep then
-                                    L_Sp := L_Sp + 1;
-                                 end if;
-                                 Stack (L_Sp) := R;
-                                 Slow := False;
-                              end if;
+                              case Cc.Place is
+                                 when In_Own =>
+                                    At_Slot := X.Slots + Cc.Slot;
+                                 when In_Proto =>
+                                    if Cc.Epoch = H.Proto_Epoch then
+                                       At_Slot := H.Objects (Cc.Holder).Slots + Cc.Slot;
+                                    end if;
+                                 when In_Binding =>
+                                    if Cc.Holder = Oid (V) then
+                                       At_Slot := Cc.Slot;
+                                    end if;
+                                 when In_String_Proto =>
+                                    null;
+                              end case;
+                           elsif I.A = A_Length and then X.Class = Array_Object then
+                              Is_Length := True;
+                              Len := X.Length;
                            end if;
                         end;
+                     elsif V.Kind = String_Value then
+                        if I.A = A_Length then
+                           Is_Length := True;
+                           Len := Length (H.all, Sid (V));
+                        elsif Cc.Place = In_String_Proto and then Cc.Epoch = H.Proto_Epoch then
+                           At_Slot := H.Objects (Cc.Holder).Slots + Cc.Slot;
+                        end if;
+                     end if;
+                     if At_Slot /= 0 and then H.Slots (At_Slot).Kind /= Empty then
+                        if I.Code = Get_Named_Keep then
+                           L_Sp := L_Sp + 1;
+                        end if;
+                        Copy (Stack (L_Sp), H.Slots (At_Slot));
+                     elsif Is_Length then
+                        if I.Code = Get_Named_Keep then
+                           L_Sp := L_Sp + 1;
+                        end if;
+                        Set_Num (Stack (L_Sp), Long_Float (Len));
+                     else
+                        Slow := True;
                      end if;
                   end;
                when Set_Named =>
@@ -4544,15 +4961,53 @@ package body Interpres.VM is
                            X  : Object renames H.Objects (Oid (T));
                            Cc : Cache renames Caches (I.C);
                         begin
-                           if Cc.Shape = X.Shape and then Cc.Holder = 0 then
-                              H.Slots (X.Slots + Cc.Slot) := Stack (L_Sp);
-                              Stack (L_Sp - 1) := Stack (L_Sp);
-                              L_Sp := L_Sp - 1;
+                           if Cc.Shape = X.Shape then
+                              Copy (H.Slots (X.Slots + Cc.Slot), Stack (L_Sp));
                               Slow := False;
+                           elsif Cc.Add_Shape = X.Shape and then Cc.Epoch = H.Proto_Epoch
+                             and then X.Class = Ordinary and then X.Extensible and then X.Root = 0
+                           then
+                              declare
+                                 N : constant Natural := H.Shapes (Cc.Next).Slot;
+                              begin
+                                 if N < X.Capacity then
+                                    Copy (H.Slots (X.Slots + N), Stack (L_Sp));
+                                    X.Shape := Cc.Next;
+                                    Slow := False;
+                                 else
+                                    Add_Shaped (H.all, Oid (T), Cc.Next, Stack (L_Sp));
+                                    Slow := H.Full;    --  then the slow way reports it
+                                 end if;
+                              end;
+                           end if;
+                           if not Slow then
+                              Copy (Stack (L_Sp - 1), Stack (L_Sp));
+                              L_Sp := L_Sp - 1;
                            end if;
                         end;
                      end if;
                   end;
+               when Define_Named =>
+                  Slow := True;
+                  if I.C /= 0 then
+                     declare
+                        X  : Object renames H.Objects (Oid (Stack (L_Sp - 1)));
+                        Cc : Cache renames Caches (I.C);
+                     begin
+                        if Cc.Add_Shape = X.Shape and then X.Root = 0 then
+                           declare
+                              N : constant Natural := H.Shapes (Cc.Next).Slot;
+                           begin
+                              if N < X.Capacity then
+                                 Copy (H.Slots (X.Slots + N), Stack (L_Sp));
+                                 X.Shape := Cc.Next;
+                                 L_Sp := L_Sp - 1;
+                                 Slow := False;
+                              end if;
+                           end;
+                        end if;
+                     end;
+                  end if;
                when Get_Keyed =>
                   declare
                      V : constant Value := Stack (L_Sp - 1);
@@ -4572,12 +5027,132 @@ package body Interpres.VM is
                               begin
                                  if Long_Float (N) = X and then H.Slots (O.Elements + N).Kind /= Empty then
                                     L_Sp := L_Sp - 1;
-                                    Stack (L_Sp) := H.Slots (O.Elements + N);
+                                    Copy (Stack (L_Sp), H.Slots (O.Elements + N));
                                     Slow := False;
                                  end if;
                               end;
                            end if;
                         end;
+                     elsif V.Kind = String_Value and then K.Kind = Number_Value then
+                        declare
+                           X : constant Long_Float := To_LF (K.P);
+                           S : constant String_Id := Sid (V);
+                        begin
+                           if X >= 0.0 and then X < Long_Float (Length (H.all, S)) then
+                              declare
+                                 N : constant Natural := Natural (Long_Float'Truncation (X));
+                              begin
+                                 if Long_Float (N) = X then
+                                    L_Sp := L_Sp - 1;
+                                    Copy (Stack (L_Sp), Str (Unit_String (H.Units (H.Strings (S).First + N))));
+                                    Slow := False;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               when Set_Keyed =>
+                  declare
+                     V : constant Value := Stack (L_Sp - 2);
+                     K : constant Value := Stack (L_Sp - 1);
+                  begin
+                     Slow := True;
+                     if V.Kind = Object_Value and then K.Kind = Number_Value then
+                        declare
+                           X : constant Long_Float := To_LF (K.P);
+                           O : Object renames H.Objects (Oid (V));
+                        begin
+                           if O.Class = Array_Object and then O.Extensible and then not O.Index_Props
+                             and then X >= 0.0 and then X < Long_Float (O.Length)
+                           then
+                              declare
+                                 N : constant Natural := Natural (Long_Float'Truncation (X));
+                              begin
+                                 if Long_Float (N) = X then
+                                    Copy (H.Slots (O.Elements + N), Stack (L_Sp));
+                                    Copy (Stack (L_Sp - 2), Stack (L_Sp));
+                                    L_Sp := L_Sp - 2;
+                                    Slow := False;
+                                 end if;
+                              end;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               when Call =>
+                  --  A script function whose call only fills registers; any
+                  --  other callee goes the general way (Start_Call).
+                  declare
+                     F_At : constant Natural := L_Sp - I.A - 1;
+                     F    : constant Value := Stack (F_At);
+                  begin
+                     Slow := True;
+                     if F.Kind = Object_Value and then H.Objects (Oid (F)).Class = Script_Function
+                       and then not H.Objects (Oid (F)).Is_Class
+                     then
+                        declare
+                           X    : Object renames H.Objects (Oid (F));
+                           Info : Function_Info renames Pg.Funcs (X.Code);
+                           B    : constant Natural := F_At + 2;
+                           C    : Context_Id := X.Context;
+                        begin
+                           if Info.Plain_Call and then Fr < Max_Frames and then B + Info.Registers + 64 <= Max_Stack
+                           then
+                              if Info.Ctx_Slots > 0 then
+                                 New_Context (H.all, X.Context, Info.Ctx_Slots, C);
+                              end if;
+                              if Info.Ctx_Slots = 0 or else C /= 0 then
+                                 Fr := Fr + 1;
+                                 declare
+                                    N : Frame renames Frames (Fr);
+                                 begin
+                                    N.Func := X.Code;
+                                    N.Ret_PC := L_PC;
+                                    N.Base := B;
+                                    N.Result_At := F_At;
+                                    N.Callee := Oid (F);
+                                    if X.Is_Arrow then
+                                       Copy (N.This, X.This_Value);
+                                    elsif not Info.Is_Strict
+                                      and then Stack (F_At + 1).Kind in Undefined | Null_Kind | Empty
+                                    then
+                                       N.This := Obj (Global);
+                                    else
+                                       Copy (N.This, Stack (F_At + 1));
+                                    end if;
+                                    N.Caller_Ctx := Ctx;
+                                    N.Args := 0;
+                                    Copy (N.New_Target, Undefined_Value);
+                                    N.Construct := False;
+                                    N.Gen := 0;
+                                 end;
+                                 for K in Natural'Min (I.A, Info.Params) .. Info.Registers - 1 loop
+                                    Copy (Stack (B + K), Undefined_Value);
+                                 end loop;
+                                 Ctx := C;
+                                 L_Base := B;
+                                 L_Sp := B + Info.Registers - 1;
+                                 L_PC := Info.First;
+                                 Slow := False;
+                              end if;
+                           end if;
+                        end;
+                     end if;
+                  end;
+               when Return_Op =>
+                  declare
+                     F : Frame renames Frames (Fr);
+                  begin
+                     if F.Construct or else Fr <= Entry_Fr then
+                        Slow := True;
+                     else
+                        Copy (Stack (F.Result_At), Stack (L_Sp));
+                        Ctx := F.Caller_Ctx;
+                        L_PC := F.Ret_PC;
+                        L_Sp := F.Result_At;
+                        Fr := Fr - 1;
+                        L_Base := Frames (Fr).Base;
                      end if;
                   end;
                when others =>
@@ -4986,14 +5561,24 @@ package body Interpres.VM is
    --  Run
    ------------------------------------------------------------------------
 
+   function C_Calloc (Count, Size : System.Storage_Elements.Storage_Count) return System.Address
+   with Import, Convention => C, External_Name => "calloc";
+   function To_Store is new Ada.Unchecked_Conversion (System.Address, Store_Access);
+
    procedure Start_Engine is
    begin
       if H = null then
-         H := new Store;
+         --  Fresh zeroed pages from the system, touched only as they are used.
+         H := To_Store (C_Calloc (1, Store'Max_Size_In_Storage_Elements));
+         if H = null then
+            raise Storage_Error;
+         end if;
          Pg := new Interpres.Compiler.Program;
          Caches := new Cache_Table;
+         Reset (H.all, Zeroed => True);
+      else
+         Reset (H.all);
       end if;
-      Reset (H.all);
       Pg.Code_Count := 0;
       Pg.Func_Count := 0;
       Pg.Const_Count := 0;
@@ -5013,6 +5598,7 @@ package body Interpres.VM is
       Virtual_Now := 0.0;
       Current_Module := 0;
       Small_Strings := [others => 0];
+      Unit_Strings := [others => 0];
       Install_Globals;
    end Start_Engine;
 

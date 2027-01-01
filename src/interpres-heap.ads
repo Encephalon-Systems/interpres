@@ -70,14 +70,16 @@ package Interpres.Heap with SPARK_Mode is
    --  Strings and atoms
    ------------------------------------------------------------------------
 
-   type Unit_Pool is array (1 .. Max_Units) of Code_Unit;
-   pragma Suppress_Initialization (Unit_Pool);
+   subtype Unit_Pool is Unit_Array (1 .. Max_Units);
    type String_Entry is record
       First    : Positive := 1;
       Length   : Natural := 0;
       Hash     : Unsigned_32 := 0;
       Hashed   : Boolean := False;
       Interned : Boolean := False;   --  it is the atom of its text
+      Built    : Boolean := False;   --  Concat made it: it may be appended to again
+      Room     : Natural := 0;       --  units kept free after it, for the next append to it
+      Shapes   : Shape_Id := 0;      --  an atom: the newest shape that adds it as a key (see Find_Key)
    end record;
    type String_Table is array (1 .. Max_Strings) of String_Entry;
    pragma Suppress_Initialization (String_Table);
@@ -98,6 +100,8 @@ package Interpres.Heap with SPARK_Mode is
       Key          : Atom := 0;
       Slot         : Natural := 0;
       Count        : Natural := 0;        --  its properties: Slot + 1
+      Jump         : Shape_Id := 0;       --  an ancestor further up (see Ancestor)
+      Same_Key     : Shape_Id := 0;       --  the shape before it that adds the same key
       Enumerable   : Boolean := True;
       Writable     : Boolean := True;
       Configurable : Boolean := True;
@@ -106,6 +110,16 @@ package Interpres.Heap with SPARK_Mode is
    type Shape_Table is array (1 .. Max_Shapes) of Shape;
    pragma Suppress_Initialization (Shape_Table);
    type Link_Table is array (0 .. Shape_Links - 1) of Shape_Id;
+
+   --  Answers of Find_Key. A shape never changes once made, so an answer
+   --  ("no such key" too) holds for good.
+   Lookup_Size : constant := 2**14;
+   type Lookup is record
+      Base  : Shape_Id := 0;
+      Key   : Atom := 0;
+      Found : Shape_Id := 0;
+   end record;
+   type Lookup_Table is array (Unsigned_32 range 0 .. Lookup_Size - 1) of Lookup;
 
    ------------------------------------------------------------------------
    --  Objects
@@ -155,6 +169,7 @@ package Interpres.Heap with SPARK_Mode is
       Table_Cap    : Natural := 0;
       Size         : Natural := 0;              --  its live entries
       Index_Props  : Boolean := False;          --  an array with an element that is a property (attributes)
+      Root         : Shape_Id := 0;             --  the root shape of the objects it is the prototype of (0: none)
    end record;
    type Object_Table is array (1 .. Max_Objects) of Object;
    pragma Suppress_Initialization (Object_Table);
@@ -183,6 +198,10 @@ package Interpres.Heap with SPARK_Mode is
       Shapes      : Shape_Table;
       Shape_Count : Shape_Id := 0;
       Links       : Link_Table;
+      Lookups     : Lookup_Table;
+      --  Counts the changes of shape of objects that are prototypes: what
+      --  was found (or not) along a prototype chain holds while it stands.
+      Proto_Epoch : Unsigned_64 := 1;
       Objects     : Object_Table;
       Obj_Count   : Object_Id := 0;
       Slots       : Slot_Pool;
@@ -193,7 +212,8 @@ package Interpres.Heap with SPARK_Mode is
    end record;
 
    --  Empty the heap (the arenas' contents are not cleared: counts only).
-   procedure Reset (H : in out Store);
+   --  Zeroed: H is fresh memory, all zero (the tables need no clearing then).
+   procedure Reset (H : in out Store; Zeroed : Boolean := False);
 
    function Length (H : Store; S : String_Id) return Natural is
      (if S in 1 .. H.Str_Count then H.Strings (S).Length else 0);
@@ -206,6 +226,9 @@ package Interpres.Heap with SPARK_Mode is
    procedure Make_String (H : in out Store; U : Unit_Array; S : out String_Id);
    --  A string of UTF-8 text.
    procedure Make_String (H : in out Store; T : String; S : out String_Id);
+   --  A and then B. Appending again and again to the result is linear: a
+   --  string made by Concat is copied to twice its room when it is appended
+   --  to, and the next append fills that room in place.
    procedure Concat (H : in out Store; A, B : String_Id; S : out String_Id);
    --  The units From .. To of A (1-based; To < From is empty).
    procedure Substring (H : in out Store; A : String_Id; From, To : Natural; S : out String_Id);
@@ -217,6 +240,7 @@ package Interpres.Heap with SPARK_Mode is
 
    --  The atom of S's text.
    procedure Intern (H : in out Store; S : String_Id; A : out Atom);
+   --  The atom of the UTF-8 text T (ASCII text that has one already makes no string).
    procedure Intern (H : in out Store; T : String; A : out Atom);
 
    --  The root shape of objects whose prototype is Proto.
@@ -227,7 +251,7 @@ package Interpres.Heap with SPARK_Mode is
    procedure Add_Key (H : in out Store; Base : Shape_Id; Key : Atom;
                       Enumerable, Writable, Configurable, Accessor : Boolean; S : out Shape_Id);
    --  The shape in Base's chain that adds Key (0 when none).
-   function Find_Key (H : Store; Base : Shape_Id; Key : Atom) return Shape_Id;
+   procedure Find_Key (H : in out Store; Base : Shape_Id; Key : Atom; Found : out Shape_Id);
 
    procedure New_Object (H : in out Store; Class : Object_Class; Proto : Object_Id; O : out Object_Id);
    --  Give O another prototype (its properties keep their order).
@@ -235,11 +259,14 @@ package Interpres.Heap with SPARK_Mode is
 
    --  O's own property Key: its slot in the pool (0 when it has none) and
    --  the shape entry that gives its attributes.
-   procedure Find_Own (H : Store; O : Object_Id; Key : Atom; Slot : out Slot_Index; Entry_Shape : out Shape_Id);
+   procedure Find_Own (H : in out Store; O : Object_Id; Key : Atom; Slot : out Slot_Index;
+                       Entry_Shape : out Shape_Id);
    --  Add O's own property Key with V (the caller knows it has none).
    procedure Add_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True;
                       Accessor : Boolean := False);
+   --  Add the property that S adds to O's present shape (S's parent), with V.
+   procedure Add_Shaped (H : in out Store; O : Object_Id; S : Shape_Id; V : Value);
    --  Add or replace O's own data property Key.
    procedure Put_Own (H : in out Store; O : Object_Id; Key : Atom; V : Value;
                       Enumerable : Boolean := True; Writable : Boolean := True; Configurable : Boolean := True);
@@ -264,6 +291,10 @@ package Interpres.Heap with SPARK_Mode is
    procedure Set_Element (H : in out Store; O : Object_Id; K : Natural; V : Value);
    procedure Set_Length (H : in out Store; O : Object_Id; L : Natural);
 
+   --  A context of Count slots, each undefined.
    procedure New_Context (H : in out Store; Parent : Context_Id; Count : Natural; C : out Context_Id);
+
+   --  S's hash, computed once.
+   procedure Hash_String (H : in out Store; S : String_Id; V : out Unsigned_32);
 
 end Interpres.Heap;

@@ -283,12 +283,12 @@ package body Interpres.Doubles with SPARK_Mode is
    end record;
 
    procedure Times (N : in out Decimal; F : Natural)
-   with Pre => F in 2 .. 10 and then N.Len < Max_Digits
+   with Pre => F in 2 .. 10_000 and then N.Len <= Max_Digits - 5
    is
       Carry : Natural := 0;
    begin
       for K in 1 .. N.Len loop
-         pragma Loop_Invariant (Carry < 10);
+         pragma Loop_Invariant (Carry < F);
          declare
             P : constant Natural := Natural (N.D (K)) * F + Carry;
          begin
@@ -296,11 +296,53 @@ package body Interpres.Doubles with SPARK_Mode is
             Carry := P / 10;
          end;
       end loop;
-      if Carry > 0 then
+      while Carry > 0 loop
+         pragma Loop_Variant (Decreases => Carry);
          N.Len := N.Len + 1;
-         N.D (N.Len) := Digit (Carry);
-      end if;
+         N.D (N.Len) := Digit (Carry mod 10);
+         Carry := Carry / 10;
+      end loop;
    end Times;
+
+   --  X, when it is a decimal of at most 15 digits with at most 22 after
+   --  the point: the least P with X = M / 10**P rounded, M < 10**15, found by
+   --  the machine's arithmetic. Two decimals of at most 15 digits never
+   --  round to one double, so M is the only one there is, and its digits
+   --  without their trailing zeros are the shortest. M is 0 for any other X.
+   --  Long: X is in the range searched and no such decimal is it (the two
+   --  roundings on the way are off by less than 1/4 at 10**15, so the
+   --  nearest integer is M whenever there is one): it needs 16 or 17 digits.
+   procedure Short_Decimal (X : Double_Bits; M : out Unsigned_64; P : out Natural; Long : out Boolean);
+
+   procedure Short_Decimal (X : Double_Bits; M : out Unsigned_64; P : out Natural; Long : out Boolean)
+   with SPARK_Mode => Off
+   is
+      F     : constant Long_Float := To_Float (X);
+      Scale : Long_Float := 1.0;
+   begin
+      M := 0;
+      P := 0;
+      Long := False;
+      if F < 1.0E-7 or else F >= 1.0E15 then
+         return;
+      end if;
+      for Try in 0 .. 22 loop
+         declare
+            Y : constant Long_Float := F * Scale;
+            N : Unsigned_64;
+         begin
+            exit when Y >= 1.0E15;
+            N := Unsigned_64 (Y);            --  the nearest integer
+            if N > 0 and then N < 10**15 and then Long_Float (N) / Scale = F then
+               M := N;
+               P := Try;
+               return;
+            end if;
+         end;
+         Scale := Scale * 10.0;              --  exact up to 10**22
+      end loop;
+      Long := True;
+   end Short_Decimal;
 
    --  The shortest digits S (1 .. K), each a Character, with the decimal
    --  point N places from the left, that read back as the positive finite X.
@@ -314,6 +356,7 @@ package body Interpres.Doubles with SPARK_Mode is
       E     : Integer;
       Exact : Decimal;
       Scale : Integer;   --  X = Exact * 10**Scale
+      Long  : Boolean;
    begin
       S := [others => '0'];
       K := 17;
@@ -346,6 +389,31 @@ package body Interpres.Doubles with SPARK_Mode is
          end;
       end if;
       declare
+         V   : Unsigned_64;
+         P   : Natural;
+         Rev : Digit_Text := [others => '0'];
+         L   : Natural := 0;
+      begin
+         Short_Decimal (X, V, P, Long);
+         if V > 0 then
+            while V > 0 and then L < 17 loop
+               pragma Loop_Variant (Decreases => V);
+               L := L + 1;
+               Rev (L) := Character'Val (Character'Pos ('0') + Natural (V mod 10));
+               V := V / 10;
+            end loop;
+            for J in 1 .. L loop
+               S (J) := Rev (L - J + 1);
+            end loop;
+            N := L - P;
+            K := Natural'Max (1, L);
+            while K > 1 and then S (K) = '0' loop
+               K := K - 1;
+            end loop;
+            return;
+         end if;
+      end;
+      declare
          V : Unsigned_64 := M;
       begin
          while V > 0 loop
@@ -357,20 +425,27 @@ package body Interpres.Doubles with SPARK_Mode is
          end loop;
       end;
       if E >= 0 then
-         for J in 1 .. E loop
-            pragma Loop_Invariant (Exact.Len <= 20 + (J - 1) * 3 / 10 + 1);
-            Times (Exact, 2);
+         for J in 1 .. E / 13 loop
+            pragma Loop_Invariant (Exact.Len <= 20 + (J - 1) * 4);
+            Times (Exact, 2**13);
          end loop;
+         if E mod 13 > 0 then
+            Times (Exact, 2**(E mod 13));
+         end if;
          Scale := 0;
       else
-         for J in 1 .. -E loop
-            pragma Loop_Invariant (Exact.Len <= 20 + (J - 1) * 7 / 10 + 1);
-            Times (Exact, 5);
+         for J in 1 .. (-E) / 5 loop
+            pragma Loop_Invariant (Exact.Len <= 20 + (J - 1) * 35 / 10 + 1);
+            Times (Exact, 5**5);
          end loop;
+         if (-E) mod 5 > 0 then
+            Times (Exact, 5**((-E) mod 5));
+         end if;
          Scale := E;
       end if;
-      --  Round Exact to each length in turn; the first that reads back wins.
-      for Len in 1 .. 17 loop
+      --  Round Exact to each length in turn; the first that reads back wins
+      --  (17 digits always do).
+      for Len in (if Long then 16 else 1) .. 17 loop
          declare
             Top   : Digit_Text := [others => '0'];
             Carry : Boolean;
@@ -436,7 +511,12 @@ package body Interpres.Doubles with SPARK_Mode is
                   P := P + 1;
                   Lit (P) := Character'Pos (Img (J));
                end loop;
-               Numeric_Value (Lit, 1, P, Value, Legacy, Status);
+               if Len = 17 then
+                  Value := X;
+                  Status := Ok;
+               else
+                  Numeric_Value (Lit, 1, P, Value, Legacy, Status);
+               end if;
                if Status = Ok and then Value = X then
                   --  Trailing zeros are not digits of s (k is the least).
                   K := Len;
@@ -484,7 +564,10 @@ package body Interpres.Doubles with SPARK_Mode is
          return;
       end if;
       Shortest (Absolute (X), Digits_Of, K, N);
-      if K <= N and then N <= 21 then
+      if K = N then
+         S (Last + 1 .. Last + K) := Digits_Of (1 .. K);
+         Last := Last + K;
+      elsif K < N and then N <= 21 then
          Put (Digits_Of (1 .. K));
          for J in K + 1 .. N loop
             Put ('0');

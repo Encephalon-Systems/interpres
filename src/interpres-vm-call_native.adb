@@ -96,7 +96,7 @@ is
       end if;
    end All_Done;
 
-   function Index_Atom (K : Natural) return Atom is (Atom_Of (Natural'Image (K) (2 .. Natural'Image (K)'Last)));
+   function Index_Atom (K : Natural) return Atom is (Number_Atom (Num (Long_Float (K)).P));
 
    --  Every own key, strings (array indexes and length too) then symbols.
    procedure All_Own_Keys (O : Object_Id; Keys : out Object_Id) is
@@ -189,6 +189,17 @@ is
    function Key_Of (K : Natural) return Atom is
      (Number_String (Interpres.Doubles.From_Integer (Long_Long_Integer (K))));
 
+   --  Set element K, straight into a plain array's elements (as Set_Keyed).
+   procedure Set_Index (O : Object_Id; K : Natural; V : Value) is
+      X : Object renames H.Objects (O);
+   begin
+      if X.Class = Array_Object and then X.Extensible and then not X.Index_Props and then K < X.Length then
+         H.Slots (X.Elements + K) := V;
+      else
+         Set (Obj (O), Key_Of (K), V, True);
+      end if;
+   end Set_Index;
+
    function Get_Index (O : Object_Id; K : Natural) return Value is
       V : Value;
    begin
@@ -204,7 +215,7 @@ is
       declare
          A : Atom;
       begin
-         Intern (H.all, Key_Of (K), A);
+         A := Index_Atom (K);
          Get (Obj (O), A, V);
       end;
       return V;
@@ -218,7 +229,7 @@ is
       declare
          A : Atom;
       begin
-         Intern (H.all, Key_Of (K), A);
+         A := Index_Atom (K);
          return Has_Property (O, A);
       end;
    end Has_Index;
@@ -254,7 +265,9 @@ is
          return -1;
       end if;
       for K in From .. Hay'Length - Needle'Length loop
-         if Hay (Hay'First + K .. Hay'First + K + Needle'Length - 1) = Needle then
+         if Hay (Hay'First + K) = Needle (Needle'First)
+           and then (Needle'Length = 1 or else Hay (Hay'First + K .. Hay'First + K + Needle'Length - 1) = Needle)
+         then
             return K;
          end if;
       end loop;
@@ -3142,7 +3155,7 @@ begin
                end loop;
                Sort_Values (Vs (1 .. N), (if Is_Callable (Arg (1)) then Arg (1) else Undefined_Value));
                for K in 1 .. N loop
-                  Set (This, Key_Of (K - 1), Vs (K), True);
+                  Set_Index (O, K - 1, Vs (K));
                end loop;
                for K in N .. N + Holes - 1 loop
                   if H.Objects (O).Class = Array_Object then
@@ -3165,7 +3178,7 @@ begin
                To   : constant Natural := Relative (Arg_Integer (3, Long_Long_Integer (L)), L);
             begin
                for K in From .. To - 1 loop
-                  Set (This, Key_Of (K), Arg (1), True);
+                  Set_Index (O, K, (if Argc >= 1 then Arg (1) else Undefined_Value));
                end loop;
                R := This;
             end;
@@ -3880,9 +3893,10 @@ begin
       when N_Str_Index_Of | N_Str_Last_Index_Of | N_Str_Includes | N_Str_Starts_With | N_Str_Ends_With =>
          declare
             S   : constant String_Id := This_String;
-            Hay : constant Unit_Array := Units (S);
             Ndl : constant Unit_Array := Units (Arg_String (1));
-            L   : constant Natural := Hay'Length;
+            L   : constant Natural := Length (H.all, S);
+            F   : constant Natural := H.Strings (S).First;
+            Hay : Unit_Array renames H.Units (F .. F + L - 1);   --  a string's units never move
          begin
             if Pending then
                return;
@@ -3906,14 +3920,14 @@ begin
                   declare
                      P : constant Natural := Relative (Long_Long_Integer'Max (0, Arg_Integer (2)), L);
                   begin
-                     R := Bool (P + Ndl'Length <= L and then Hay (P + 1 .. P + Ndl'Length) = Ndl);
+                     R := Bool (P + Ndl'Length <= L and then Hay (F + P .. F + P + Ndl'Length - 1) = Ndl);
                   end;
                when others =>
                   declare
                      E : constant Natural := Relative (Long_Long_Integer'Max (0, Arg_Integer (2,
                        Long_Long_Integer (L))), L);
                   begin
-                     R := Bool (Ndl'Length <= E and then Hay (E - Ndl'Length + 1 .. E) = Ndl);
+                     R := Bool (Ndl'Length <= E and then Hay (F + E - Ndl'Length .. F + E - 1) = Ndl);
                   end;
             end case;
          end;
