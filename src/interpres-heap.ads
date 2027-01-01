@@ -169,6 +169,8 @@ package Interpres.Heap with SPARK_Mode is
       Table_Cap    : Natural := 0;
       Size         : Natural := 0;              --  its live entries
       Index_Props  : Boolean := False;          --  an array with an element that is a property (attributes)
+      No_Name      : Boolean := False;          --  a function whose name was deleted
+      No_Length    : Boolean := False;          --  ... whose length was
       Root         : Shape_Id := 0;             --  the root shape of the objects it is the prototype of (0: none)
    end record;
    type Object_Table is array (1 .. Max_Objects) of Object;

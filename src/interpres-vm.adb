@@ -612,8 +612,12 @@ package body Interpres.VM is
       X : Object renames H.Objects (O);
    begin
       Found := False;
+      R := Undefined_Value;
       if Key = A_Length then
-         Found := True;
+         Found := not X.No_Length;
+         if not Found then
+            return;
+         end if;
          if X.Class = Script_Function then
             R := Int_Value (Long_Long_Integer (Pg.Funcs (X.Code).Length));
          elsif X.Class = Native_Function then
@@ -622,7 +626,10 @@ package body Interpres.VM is
             R := Int_Value (0);
          end if;
       elsif Key = A_Name then
-         Found := True;
+         Found := not X.No_Name;
+         if not Found then
+            return;
+         end if;
          if X.Class = Script_Function then
             R := Str (Pg.Funcs (X.Code).Name);
          elsif X.Class = Native_Function then
@@ -1763,6 +1770,59 @@ package body Interpres.VM is
          end loop;
       end;
    end For_In_Keys;
+
+   --  Key, which for-in found in O, is still there (14.7.5.9: a key deleted
+   --  before it is reached is not visited).
+   function Still_There (O : Object_Id; Key : Atom) return Boolean is
+     (Has_Property (O, Key)
+      or else (H.Objects (O).Class = String_Object and then Index_Of_String (Key) >= 0));
+
+   --  Delete O's own property Key: Ok is False when it may not be.
+   procedure Delete_Property (O : Object_Id; Key : Atom; Ok : out Boolean) is
+      X     : Object renames H.Objects (O);
+      Slot  : Slot_Index;
+      E     : Shape_Id;
+      Idx   : constant Long_Long_Integer := Index_Of_String (Key);
+      Is_Fn : constant Boolean := X.Class in Script_Function | Native_Function | Bound_Function;
+   begin
+      Ok := True;
+      Find_Own (H.all, O, Key, Slot, E);
+      if Slot = 0 and then Is_Fn then
+         --  Name, length and prototype, before anything made them.
+         declare
+            V     : Value;
+            Found : Boolean;
+         begin
+            Function_Special (O, Key, V, Found);
+            if Found and then X.Sealed then
+               Ok := False;
+               return;
+            end if;
+            Find_Own (H.all, O, Key, Slot, E);   --  (a prototype is made now)
+         end;
+      end if;
+      if Slot /= 0 then
+         Ok := H.Shapes (E).Configurable;
+         if not Ok then
+            return;
+         end if;
+         Delete_Own (H.all, O, Key);
+      elsif X.Class in Array_Object | Arguments_Object and then Idx >= 0
+        and then Idx < Long_Long_Integer (X.Length)
+      then
+         Ok := not (X.Frozen or else X.Sealed);
+         if Ok then
+            Set_Element (H.all, O, Natural (Idx), Empty_Value);
+         end if;
+      elsif X.Class in Array_Object | String_Object and then Key = A_Length then
+         Ok := False;
+      end if;
+      if Is_Fn and then Key = A_Name then
+         X.No_Name := True;
+      elsif Is_Fn and then Key = A_Length then
+         X.No_Length := True;
+      end if;
+   end Delete_Property;
 
    --  An iterator over V (arrays, strings, arguments, iterators).
    ------------------------------------------------------------------------
@@ -3708,41 +3768,11 @@ package body Interpres.VM is
                if Target.Kind in Undefined | Null_Kind then
                   Throw_Type ("Cannot convert undefined or null to object");
                elsif Target.Kind = Object_Value then
-                  declare
-                     O    : constant Object_Id := Oid (Target);
-                     Slot : Slot_Index;
-                     E    : Shape_Id;
-                     Idx  : constant Long_Long_Integer := Index_Of_String (Key);
-                  begin
-                     if H.Objects (O).Class in Array_Object | Arguments_Object and then Idx >= 0
-                       and then (H.Objects (O).Frozen or else H.Objects (O).Sealed)
-                       and then Idx < Long_Long_Integer (H.Objects (O).Length)
-                     then
-                        R := False;
-                        if I.B = 1 then
-                           Throw_Type ("Cannot delete property '" & Atom_Text (Key) & "' of [object Array]");
-                        end if;
-                     elsif H.Objects (O).Class in Array_Object | Arguments_Object and then Idx >= 0
-                       and then not Has_Own_Named (O, Key)   --  an element with attributes: below
-                     then
-                        if Idx < Long_Long_Integer (H.Objects (O).Length) then
-                           Set_Element (H.all, O, Natural (Idx), Empty_Value);
-                        end if;
-                     else
-                        Find_Own (H.all, O, Key, Slot, E);
-                        if Slot /= 0 and then H.Slots (Slot).Kind /= Empty then
-                           if H.Shapes (E).Configurable then
-                              Delete_Own (H.all, O, Key);
-                           else
-                              R := False;
-                              if I.B = 1 then
-                                 Throw_Type ("Cannot delete property '" & Atom_Text (Key) & "' of "
-                                             & Object_Label (O));
-                              end if;
-                           end if;
-                        end if;
-                     end if;
-                  end;
+                  Delete_Property (Oid (Target), Key, R);
+                  if not R and then I.B = 1 then
+                     Throw_Type ("Cannot delete property '" & Atom_Text (Key) & "' of "
+                                 & Object_Label (Oid (Target)));
+                  end if;
                end if;
                Stack (Sp) := Bool (R);
             end;
@@ -4258,6 +4288,7 @@ package body Interpres.VM is
             begin
                For_In_Keys (Stack (Sp), Keys);
                Make_Iterator (Obj (Keys), It);
+               H.Objects (It).Target := (if Stack (Sp).Kind = Object_Value then Oid (Stack (Sp)) else 0);
                Stack (Sp) := Obj (It);
             end;
          when Iter_Start =>
@@ -4272,7 +4303,12 @@ package body Interpres.VM is
                V    : Value;
                Done : Boolean;
             begin
-               Iterator_Step (Oid (Stack (Sp)), V, Done);
+               loop
+                  Iterator_Step (Oid (Stack (Sp)), V, Done);
+                  exit when Done or else Pending or else I.Code = Iter_Next
+                    or else H.Objects (Oid (Stack (Sp))).Target = 0
+                    or else Still_There (H.Objects (Oid (Stack (Sp))).Target, Sid (V));
+               end loop;
                if Done then
                   Sp := Sp - 1;
                   PC := I.A;

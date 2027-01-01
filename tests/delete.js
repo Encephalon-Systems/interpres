@@ -28,3 +28,14 @@ globalThis.gg=1;delete globalThis.gg;p(typeof gg);globalThis.gg=2;p(gg);
 for(let i=0;i<60000;i++){const j=R(6),k='k'+R(j<3?6:40),o=os[j],m=ms[j];switch(R(5)){case 0:case 1:o[k]=i;m.set(k,i);break;case 2:case 3:delete o[k];m.delete(k);break;default:if(o[k]!==m.get(k)||(k in o)!==m.has(k))bad++}if(i%50===0&&J(o)!==J(Object.fromEntries(m)))bad++;if(i%50===0&&Object.keys(o).join()!==[...m.keys()].join())bad++}p('bad',bad)}
 {const o={};for(let i=0;i<400000;i++){o.x=i;o.y=i;delete o.x}p(J(o))}
 {const o={};for(let i=0;i<100;i++)o['q'+i]=i;for(let i=0;i<200000;i++){const k='q'+i%100;delete o[k];o[k]=i}p(Object.keys(o).length,Object.keys(o)[0])}
+// for-in: a key deleted before it is reached is not visited
+{const r=(o,f)=>{const s=[];for(const k in o){s.push(k);f(o,k)}return s.join()};
+p(r({b:2,a:3},o=>{delete o.a}),r({a:1,b:2,c:3},o=>{delete o.b;o.b=1}),r({a:1,b:2,c:3},(o,k)=>{delete o[k]}),r([1,2,3],o=>{delete o[1]}),r([1,2,3],o=>{o.length=1}),r({3:1,1:2},o=>{delete o[3]}));
+const P={x:1,y:2};p(r(Object.create(P),()=>{delete P.y}));const Q=Object.create({v:0,w:1});Q.v=1;p(r(Q,o=>{delete o.v}),r(new String('abc'),()=>{}),r('abc',()=>{}),r({a:1,b:2},o=>{Object.defineProperty(o,'b',{get(){throw 1}})}));
+function A(){return r(arguments,a=>{delete a[1]})}p(A(1,2,3));let n=0;for(const k in {a:1,b:2,c:3}){if(k==='b')continue;n++;for(const j in {q:1})n++}p(n)}
+// functions: name and length go for good, prototype cannot
+{const fs=[function f(a){},a=>1,class C{constructor(a,b){}},Math.max.bind(null,1),function(){}.bind(),class S{static name='q';static length=4}];
+for(const f of fs){p(delete f.name,Object.hasOwn(f,'name'),D(f,'name'),JSON.stringify(f.name),delete f.length,Object.hasOwn(f,'length'),f.length,delete f.name);Object.defineProperty(f,'name',{value:'z',configurable:true});p(f.name,Reflect.deleteProperty(f,'name'),Object.hasOwn(f,'name'))}
+function g(a){}p(T(()=>delete g.prototype),Reflect.deleteProperty(g,'prototype'),typeof g.prototype,g.length);function h(){}Object.freeze(h);p(T(()=>delete h.name),h.name,Reflect.deleteProperty(h,'name'));
+const mm=Math.hypot;delete mm.name;p(Object.hasOwn(mm,'name'),Object.hasOwn(Math.abs,'name'));
+p(T(()=>delete [].length),Reflect.deleteProperty([1],'length'),Reflect.deleteProperty(new String('a'),'length'),Reflect.deleteProperty(Object.freeze([1]),0),delete [1][5])}
