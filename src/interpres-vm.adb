@@ -735,6 +735,16 @@ package body Interpres.VM is
             if Key = A_Length then
                Found := True;
                R := Int_Value (Long_Long_Integer (Length (H.all, Sid (H.Objects (O).This_Value))));
+            else
+               declare
+                  S : constant String_Id := Sid (H.Objects (O).This_Value);
+                  I : constant Long_Long_Integer := Index_Of_String (Key);
+               begin
+                  if I >= 0 and then I < Long_Long_Integer (Length (H.all, S)) then
+                     Found := True;
+                     R := Str (Unit_String (Unit (H.all, S, Natural (I) + 1)));
+                  end if;
+               end;
             end if;
          when others =>
             null;
@@ -1132,6 +1142,17 @@ package body Interpres.VM is
                   return NaN_Value;
                end if;
             end loop;
+            --  What the literal reader lets by: a prefix, a point or an
+            --  exponent with no digits.
+            if W'Last >= 2 and then W (1) = '0' and then W (2) in 'x' | 'X' | 'o' | 'O' | 'b' | 'B' then
+               if W'Last = 2 then
+                  return NaN_Value;
+               end if;
+            elsif W (W'Last) not in '0' .. '9' | '.'
+              or else not (W (1) in '0' .. '9' or else (W'Last >= 2 and then W (1) = '.' and then W (2) in '0' .. '9'))
+            then
+               return NaN_Value;
+            end if;
             --  Leading zeros are decimal here, never legacy octal.
             declare
                J : Positive := 1;
@@ -2074,6 +2095,17 @@ package body Interpres.VM is
       end if;
    end Make_Iterator;
 
+   --  Element K of the array O; one with attributes or a getter is a
+   --  property. Empty: a hole.
+   function Item_At (O : Object_Id; K : Natural) return Value is
+      V : Value := Element (H.all, O, K);
+   begin
+      if V.Kind = Empty and then H.Objects (O).Index_Props then
+         Get (Obj (O), Number_Atom (Num (Long_Float (K)).P), V);
+      end if;
+      return V;
+   end Item_At;
+
    --  The iterator's next value; Done at the end.
    procedure Iterator_Step (It : Object_Id; V : out Value; Done : out Boolean) is
       Src : constant Value := H.Objects (It).This_Value;
@@ -2189,7 +2221,7 @@ package body Interpres.VM is
                when 2 =>
                   declare
                      E : Object_Id;
-                     X : Value := Element (H.all, A, I);
+                     X : Value := Item_At (A, I);
                   begin
                      if X.Kind = Empty then
                         X := Undefined_Value;
@@ -2200,7 +2232,7 @@ package body Interpres.VM is
                      V := Obj (E);
                   end;
                when others =>
-                  V := Element (H.all, A, I);
+                  V := Item_At (A, I);
                   if V.Kind = Empty then
                      V := Undefined_Value;
                   end if;
@@ -2227,6 +2259,29 @@ package body Interpres.VM is
    procedure Make_Coroutine (G : out Natural);
    procedure New_Promise (P : out Object_Id; Proto : Object_Id := 0);
    procedure Async_Step (G : Natural; Sent : Value; Is_Throw : Boolean);
+
+   --  A primitive as an object (7.1.18 ToObject); null and undefined stay.
+   function Boxed (V : Value) return Value is
+      O : Object_Id;
+   begin
+      if V.Kind in Object_Value | Undefined | Null_Kind | Empty then
+         return V;
+      end if;
+      New_Object (H.all,
+                  (case V.Kind is
+                      when String_Value => String_Object, when Number_Value => Number_Object,
+                      when Symbol_Value => Symbol_Object, when BigInt_Value => BigInt_Object,
+                      when others => Boolean_Object),
+                  (case V.Kind is
+                      when String_Value => String_Proto, when Number_Value => Number_Proto,
+                      when Symbol_Value => Symbol_Proto, when BigInt_Value => BigInt_Proto,
+                      when others => Boolean_Proto), O);
+      if O = 0 then
+         return V;
+      end if;
+      H.Objects (O).This_Value := V;
+      return Obj (O);
+   end Boxed;
 
    procedure Start_Call (F_At : Natural; Argc : Natural; Construct : Boolean; New_Target : Value;
                          Entered : out Boolean) is
@@ -2264,6 +2319,8 @@ package body Interpres.VM is
                      This := X.This_Value;
                   elsif not Info.Is_Strict and then This.Kind in Undefined | Null_Kind | Empty then
                      This := Obj (Global);
+                  elsif not Info.Is_Strict then
+                     This := Boxed (This);
                   end if;
                   Fr := Fr + 1;
                   Frames (Fr) := (Func => X.Code, Ret_PC => PC, Base => B, Result_At => F_At, Callee => O,
@@ -5245,6 +5302,8 @@ package body Interpres.VM is
                            C    : Context_Id := X.Context;
                         begin
                            if Info.Plain_Call and then Fr < Max_Frames and then B + Info.Registers + 64 <= Max_Stack
+                             and then (Info.Is_Strict or else X.Is_Arrow
+                                       or else Stack (F_At + 1).Kind in Object_Value | Undefined | Null_Kind | Empty)
                            then
                               if Info.Ctx_Slots > 0 then
                                  New_Context (H.all, X.Context, Info.Ctx_Slots, C);

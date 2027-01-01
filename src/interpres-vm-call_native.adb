@@ -208,7 +208,9 @@ is
          if V.Kind /= Empty then
             return V;
          end if;
-         if H.Objects (O).Proto = Array_Proto or else H.Objects (O).Proto = Object_Proto then
+         if (H.Objects (O).Proto = Array_Proto or else H.Objects (O).Proto = Object_Proto)
+           and then not H.Objects (O).Index_Props
+         then
             return Undefined_Value;
          end if;
       end if;
@@ -224,7 +226,11 @@ is
    function Has_Index (O : Object_Id; K : Natural) return Boolean is
    begin
       if H.Objects (O).Class in Array_Object | Arguments_Object then
-         return K < H.Objects (O).Length and then Element (H.all, O, K).Kind /= Empty;
+         if K < H.Objects (O).Length and then Element (H.all, O, K).Kind /= Empty then
+            return True;
+         elsif not H.Objects (O).Index_Props then
+            return False;
+         end if;
       end if;
       declare
          A : Atom;
@@ -917,29 +923,44 @@ is
 
    JSON_Depth : Natural := 0;
 
-   procedure Stringify (V0 : Value; Gap : Unit_Array; Indent : Unit_Array; Out_U : out Units_Access;
+   --  V0 is Holder's property Key, or its element Index (when not -1).
+   --  Change: the replacer, when it is a function. Only: an array of the
+   --  keys wanted (atoms), when it is a list; else 0.
+   procedure Stringify (V0 : Value; Holder : Value; Key : String_Id; Index : Integer; Change : Value;
+                        Only : Object_Id; Gap : Unit_Array; Indent : Unit_Array; Out_U : out Units_Access;
                         Skip : out Boolean)
    is
       V : Value := V0;
+      function Key_Value return Value is
+        (if Index >= 0 then Str (Number_String (Num (Long_Float (Index)).P)) else Str (Key));
    begin
       Skip := False;
       Out_U := null;
-      if V.Kind = Object_Value then
+      if V.Kind in Object_Value | BigInt_Value then
          declare
             F : Value;
          begin
             Get (V, Atom_Of ("toJSON"), F);
-            if Is_Callable (F) then
+            if not Pending and then Is_Callable (F) then
                declare
                   T : constant Value := V;
                begin
-                  Call_Value (F, T, No_Args, V);
+                  Call_Value (F, T, [1 => Key_Value], V);
                end;
             end if;
          end;
+      end if;
+      if not Pending and then Change.Kind = Object_Value then
+         declare
+            T : constant Value := V;
+         begin
+            Call_Value (Change, Holder, [Key_Value, T], V);
+         end;
+      end if;
+      if V.Kind = Object_Value then
          if V.Kind = Object_Value then
             case H.Objects (Oid (V)).Class is
-               when Number_Object | String_Object | Boolean_Object =>
+               when Number_Object | String_Object | Boolean_Object | BigInt_Object =>
                   V := H.Objects (Oid (V)).This_Value;
                when others =>
                   null;
@@ -983,8 +1004,12 @@ is
                Keys   : Object_Id;
                Count  : Natural;
             begin
-               New_Array (0, Keys);
-               if not Is_Arr then
+               if Only = 0 or else Is_Arr then
+                  New_Array (0, Keys);
+               else
+                  Keys := Only;
+               end if;
+               if not Is_Arr and then Only = 0 then
                   Own_Keys (O, Keys);
                end if;
                Count := (if Is_Arr then H.Objects (O).Length else H.Objects (Keys).Length);
@@ -1005,7 +1030,9 @@ is
                            Key := Sid (Element (H.all, Keys, K));
                            Get (V, Key, E);
                         end if;
-                        Stringify (E, Gap, Inner, P, S);
+                        if not Pending then
+                           Stringify (E, V, Key, (if Is_Arr then K else -1), Change, Only, Gap, Inner, P, S);
+                        end if;
                         if Pending then
                            JSON_Depth := JSON_Depth - 1;
                            Skip := True;
@@ -2105,21 +2132,8 @@ begin
       when N_Object =>
          if Arg (1).Kind = Object_Value then
             R := Arg (1);
-         elsif Arg (1).Kind in String_Value | Number_Value | Boolean_Value then
-            declare
-               O : Object_Id;
-            begin
-               New_Object (H.all, (case Arg (1).Kind is
-                                      when String_Value => String_Object,
-                                      when Number_Value => Number_Object,
-                                      when others => Boolean_Object),
-                           (case Arg (1).Kind is
-                               when String_Value => String_Proto,
-                               when Number_Value => Number_Proto,
-                               when others => Boolean_Proto), O);
-               H.Objects (O).This_Value := Arg (1);
-               R := Obj (O);
-            end;
+         elsif Arg (1).Kind not in Undefined | Null_Kind | Empty then
+            R := Boxed (Arg (1));
          else
             declare
                O : Object_Id;
@@ -2958,7 +2972,9 @@ begin
                         Base_L : constant Natural := H.Objects (A).Length;
                      begin
                         for K in 0 .. H.Objects (Oid (V)).Length - 1 loop
-                           Set_Element (H.all, A, Base_L + K, Element (H.all, Oid (V), K));
+                           Set_Element (H.all, A, Base_L + K,
+                                        (if Has_Index (Oid (V), K) then Get_Index (Oid (V), K) else Empty_Value));
+                           exit when Pending;
                         end loop;
                      end;
                   else
@@ -4607,11 +4623,49 @@ begin
                  (declare U : constant Unit_Array := Units (Sid (Arg (3)));
                   begin U (U'First .. U'First + Natural'Min (10, U'Length) - 1))
                else Nothing);
-            P    : Units_Access;
-            Skip : Boolean;
+            P      : Units_Access;
+            Skip   : Boolean;
+            Change : constant Value := (if Is_Callable (Arg (2)) then Arg (2) else Undefined_Value);
+            Holder : Value := Undefined_Value;
+            Only   : Object_Id := 0;
          begin
             JSON_Depth := 0;
-            Stringify (Arg (1), Gap, Nothing, P, Skip);
+            if Change.Kind = Object_Value then
+               declare
+                  O : Object_Id;
+               begin
+                  New_Object (H.all, Ordinary, Object_Proto, O);
+                  Put (O, A_Empty, Arg (1));
+                  Holder := Obj (O);
+               end;
+            elsif Arg (2).Kind = Object_Value and then H.Objects (Oid (Arg (2))).Class = Array_Object then
+               New_Array (0, Only);
+               for K in 0 .. H.Objects (Oid (Arg (2))).Length - 1 loop
+                  declare
+                     E   : constant Value := Get_Index (Oid (Arg (2)), K);
+                     A   : Atom;
+                     Old : Boolean := False;
+                  begin
+                     exit when Pending;
+                     if E.Kind in String_Value | Number_Value
+                       or else (E.Kind = Object_Value
+                                and then H.Objects (Oid (E)).Class in String_Object | Number_Object)
+                     then
+                        To_Key (E, A);
+                        for J in 0 .. H.Objects (Only).Length - 1 loop
+                           Old := Old or else Sid (Element (H.all, Only, J)) = A;
+                        end loop;
+                        if not Old then
+                           Push (Only, Str (A));
+                        end if;
+                     end if;
+                  end;
+               end loop;
+            end if;
+            if Pending then
+               return;
+            end if;
+            Stringify (Arg (1), Holder, A_Empty, -1, Change, Only, Gap, Nothing, P, Skip);
             R := (if Skip or else Pending then Undefined_Value else New_Units (P.all));
          end;
       when N_JSON_Parse =>

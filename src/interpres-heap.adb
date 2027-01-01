@@ -974,6 +974,11 @@ package body Interpres.Heap with SPARK_Mode is
             return;
          end if;
       end if;
+      --  Past the end, holes: what an array held before it was shortened is
+      --  still in the slots after it.
+      for J in H.Objects (O).Length .. K - 1 loop
+         H.Slots (H.Objects (O).Elements + J) := Empty_Value;
+      end loop;
       H.Slots (H.Objects (O).Elements + K) := V;
       if K >= H.Objects (O).Length then
          H.Objects (O).Length := K + 1;

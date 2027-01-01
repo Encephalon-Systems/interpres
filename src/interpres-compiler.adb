@@ -39,7 +39,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       Captured : Boolean := False;
       Reg      : Natural := 0;
       Slot     : Natural := 0;
-      Decl_Pos : Natural := 0;
+      Ready_At : Natural := 0;       --  a let, const or class: a read before this position may be too early
       Placed   : Boolean := False;   --  a simple parameter: its register is its position
       Next     : Natural := 0;
       Import_Of  : Natural := 0;     --  an import: the hidden name holding its module's namespace
@@ -206,28 +206,39 @@ package body Interpres.Compiler with SPARK_Mode => Off is
          return;
       end if;
       Name_Count := Name_Count + 1;
-      Names (Name_Count) := (Name => A, Kind => K, Scope => S, Decl_Pos => Pos,
+      Names (Name_Count) := (Name => A, Kind => K, Scope => S, Ready_At => Pos,
                              Next => Scopes (S).First_Name, others => <>);
       Scopes (S).First_Name := Name_Count;
    end Declare_Name;
 
-   --  Every name a pattern binds, declared in S as K.
-   procedure Declare_Pattern (P : Node_Id; S : Natural; K : Name_Kind) is
+   --  The names of S are not ready before Position.
+   procedure Ready_After (S : Natural; Position : Natural) is
+      K : Natural := Scopes (S).First_Name;
+   begin
+      while K /= 0 loop
+         Names (K).Ready_At := Natural'Max (Names (K).Ready_At, Position);
+         K := Names (K).Next;
+      end loop;
+   end Ready_After;
+
+   --  Every name a pattern binds, declared in S as K; ready after Ready, the
+   --  end of its initialiser.
+   procedure Declare_Pattern (P : Node_Id; S : Natural; K : Name_Kind; Ready : Natural := 0) is
    begin
       case Kind (P) is
          when Identifier =>
-            Declare_Name (S, Name_Of (P), K, Nd (P).First);
+            Declare_Name (S, Name_Of (P), K, Natural'Max (Nd (P).First, Ready));
          when Assignment_Expression =>
-            Declare_Pattern (Nd (P).A, S, K);
+            Declare_Pattern (Nd (P).A, S, K, Ready);
          when Spread_Element =>
-            Declare_Pattern (Nd (P).A, S, K);
+            Declare_Pattern (Nd (P).A, S, K, Ready);
          when Array_Expression =>
             declare
                E : Node_Id := Nd (P).A;
             begin
                while E /= 0 loop
                   if Kind (E) /= Hole then
-                     Declare_Pattern (E, S, K);
+                     Declare_Pattern (E, S, K, Ready);
                   end if;
                   E := Nd (E).Next;
                end loop;
@@ -238,11 +249,11 @@ package body Interpres.Compiler with SPARK_Mode => Off is
             begin
                while E /= 0 loop
                   if Kind (E) = Spread_Element then
-                     Declare_Pattern (Nd (E).A, S, K);
+                     Declare_Pattern (Nd (E).A, S, K, Ready);
                   elsif Nd (E).Var = Shorthand and then Nd (E).B = 0 then
-                     Declare_Pattern (Nd (E).A, S, K);
+                     Declare_Pattern (Nd (E).A, S, K, Ready);
                   else
-                     Declare_Pattern (Nd (E).B, S, K);
+                     Declare_Pattern (Nd (E).B, S, K, Ready);
                   end if;
                   E := Nd (E).Next;
                end loop;
@@ -362,13 +373,13 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                      D : Node_Id := Nd (E).A;
                   begin
                      while D /= 0 loop
-                        Declare_Pattern (Nd (D).A, S, (if Nd (E).Var = Let then N_Let else N_Const));
+                        Declare_Pattern (Nd (D).A, S, (if Nd (E).Var = Let then N_Let else N_Const), Nd (D).Last);
                         D := Nd (D).Next;
                      end loop;
                   end;
                end if;
             when Class_Declaration =>
-               Declare_Name (S, Name_Of (Nd (E).A), N_Class, Nd (E).First);
+               Declare_Name (S, Name_Of (Nd (E).A), N_Class, Nd (E).Last);
             when Function_Declaration =>
                if Functions and then Nd (E).A /= 0 then
                   Declare_Name (S, Name_Of (Nd (E).A), N_Function, Nd (E).First);
@@ -385,13 +396,14 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                                  DD : Node_Id := Nd (D).A;
                               begin
                                  while DD /= 0 loop
-                                    Declare_Pattern (Nd (DD).A, S, (if Nd (D).Var = Let then N_Let else N_Const));
+                                    Declare_Pattern (Nd (DD).A, S, (if Nd (D).Var = Let then N_Let else N_Const),
+                                                     Nd (DD).Last);
                                     DD := Nd (DD).Next;
                                  end loop;
                               end;
                            end if;
                         when Class_Declaration =>
-                           Declare_Name (S, Name_Of (Nd (D).A), N_Class, Nd (D).First);
+                           Declare_Name (S, Name_Of (Nd (D).A), N_Class, Nd (D).Last);
                         when Function_Declaration =>
                            Declare_Name (S, Name_Of (Nd (D).A), N_Function, Nd (D).First);
                         when others =>
@@ -407,9 +419,9 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                      Declare_Name (S, (if Nd (D).A /= 0 then Name_Of (Nd (D).A) else Default_Atom), N_Function,
                                    Nd (D).First);
                   elsif Kind (D) = Class_Declaration and then Nd (D).A /= 0 then
-                     Declare_Name (S, Name_Of (Nd (D).A), N_Class, Nd (D).First);
+                     Declare_Name (S, Name_Of (Nd (D).A), N_Class, Nd (D).Last);
                   else
-                     Declare_Name (S, Default_Atom, N_Const, Nd (E).First);
+                     Declare_Name (S, Default_Atom, N_Const, Nd (E).Last);
                   end if;
                end;
             when Import_Declaration =>
@@ -663,6 +675,9 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                New_Scope (Block_Scope, S, N, H);
                if Kind (X.A) = Var_Declaration and then Nd (X.A).Var in Let | Const then
                   Declare_Lexical (X.A, H, False);
+                  if X.Kind /= For_Statement then
+                     Ready_After (H, Nd (X.B).Last);      --  not in what is walked
+                  end if;
                end if;
                if Kind (X.A) = Var_Declaration then
                   Resolve (X.A, H);
@@ -702,6 +717,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                   Declare_Lexical (Nd (C).B, B, True);
                   C := Nd (C).Next;
                end loop;
+               Ready_After (B, Natural'Last);      --  a case may have passed over it
                C := X.B;
                while C /= 0 loop
                   Resolve (Nd (C).A, B);
@@ -759,7 +775,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
                New_Scope (Block_Scope, S, N, CS);
                Scopes (CS).Strict := True;
                if X.A /= 0 then
-                  Declare_Name (CS, Name_Of (X.A), N_Const, Nd (N).First);
+                  Declare_Name (CS, Name_Of (X.A), N_Const, Nd (N).Last);
                end if;
                Resolve (X.B, CS);
                New_Scope (Function_Scope, CS, 0, FI);
@@ -1051,7 +1067,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
 
    function Needs_Check (K : Natural; S : Natural; N : Node_Id) return Boolean is
      (Names (K).Kind in N_Let | N_Const | N_Class
-      and then (Scopes (Names (K).Scope).Func /= Scopes (S).Func or else Nd (N).First <= Names (K).Decl_Pos));
+      and then (Scopes (Names (K).Scope).Func /= Scopes (S).Func or else Nd (N).First <= Names (K).Ready_At));
 
    procedure Emit_Load_Name (N : Node_Id; S : Natural) is
       A : constant Atom := Name_Of (N);
@@ -1095,16 +1111,8 @@ package body Interpres.Compiler with SPARK_Mode => Off is
    --  declaration's own store (no const or TDZ check).
    procedure Emit_Store_Atom (A : Atom; S : Natural; N : Node_Id; Init : Boolean) is
       K : constant Natural := Lookup (S, A);
-   begin
-      if K = 0 then
-         Emit (Store_Global, A, (if Scopes (S).Strict then 1 else 0), New_Cache, N);
-      elsif (Names (K).Kind = N_Const and then not Init) or else Names (K).Kind = N_Import then
-         Emit (Throw_Error, 0, 1, N => N);   --  TypeError: assignment to a constant
-      elsif Names (K).Kind = N_Callee and then not Init then
-         if Scopes (S).Strict then
-            Emit (Throw_Error, 0, 1, N => N);
-         end if;   --  sloppy: the assignment is ignored
-      else
+      procedure Check is
+      begin
          if not Init and then Needs_Check (K, S, N) then
             if Names (K).Captured then
                Emit (Load_Ctx, Depth_To (S, K), Names (K).Slot, N => N);
@@ -1115,6 +1123,19 @@ package body Interpres.Compiler with SPARK_Mode => Off is
             end if;
             Emit (Pop);
          end if;
+      end Check;
+   begin
+      if K = 0 then
+         Emit (Store_Global, A, (if Scopes (S).Strict then 1 else 0), New_Cache, N);
+      elsif (Names (K).Kind = N_Const and then not Init) or else Names (K).Kind = N_Import then
+         Check;
+         Emit (Throw_Error, 0, 1, N => N);   --  TypeError: assignment to a constant
+      elsif Names (K).Kind = N_Callee and then not Init then
+         if Scopes (S).Strict then
+            Emit (Throw_Error, 0, 1, N => N);
+         end if;   --  sloppy: the assignment is ignored
+      else
+         Check;
          if Names (K).Captured then
             Emit (Store_Ctx, Depth_To (S, K), Names (K).Slot, N => N);
          else
@@ -2293,7 +2314,14 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       Lexical : constant Boolean := Decl and then Nd (X.A).Var in Let | Const;
       Fresh  : constant Boolean := Lexical and then Scopes (H).Has_Context;
    begin
-      Expression (X.B, S);
+      if Lexical then
+         --  It is evaluated where the loop's names are, and not ready.
+         Enter_Scope (H, 0, False);
+         Expression (X.B, H);
+         Leave_Scope (H);
+      else
+         Expression (X.B, S);
+      end if;
       Emit ((if X.Kind = For_In_Statement then For_In_Start else Iter_Start), N => N);
       Push_Target ((Kind => Iterator_Target, others => <>));
       Top := Label_Here;
@@ -2821,11 +2849,6 @@ package body Interpres.Compiler with SPARK_Mode => Off is
       Pg.Funcs (Info).Is_Class_Ctor := True;
       Pg.Funcs (Info).Is_Derived := X.B /= 0;
       Emit (Make_Class, Info, (if X.B /= 0 then 1 else 0), N => N);   --  [F P]
-      if X.A /= 0 then
-         Emit (Swap);
-         Emit_Store_Atom (Name_Of (X.A), CS, N, True);
-         Emit (Swap);
-      end if;
       M := X.C;
       while M /= 0 and then not Failed loop
          if Kind (M) = Method_Definition and then Nd (M).Var /= Init
@@ -2841,6 +2864,12 @@ package body Interpres.Compiler with SPARK_Mode => Off is
          end if;
          M := Nd (M).Next;
       end loop;
+      --  The class has its name once the methods' keys are worked out.
+      if X.A /= 0 then
+         Emit (Swap);
+         Emit_Store_Atom (Name_Of (X.A), CS, N, True);
+         Emit (Swap);
+      end if;
       if Has_Members (N, False) then
          Emit (Make_Closure, Field_Function (N, False));
          Emit (Set_Field_Init);

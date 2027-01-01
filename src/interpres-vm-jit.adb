@@ -1332,6 +1332,21 @@ package body Jit is
       Address_Of (R8, Mem (RDX, (2 + Info.Registers + 64) * Value_Size));
       Compare (R8, Mem (R10, S_Last_Top), True);
       Jump_If (Above, Fail);
+      if not Info.Is_Strict and then not Info.Is_Arrow then
+         --  A primitive this is made an object by the interpreter.
+         declare
+            Good : constant Label := New_Label;
+         begin
+            Load_Byte (R8, Mem (RDX, Value_Size));
+            Compare_Constant (R8, K_Pos (Object_Value));
+            Jump_If (Equal, Good);
+            Compare_Constant (R8, K_Pos (Null_Kind));
+            Jump_If (Below_Equal, Good);
+            Compare_Constant (R8, K_Pos (Empty));
+            Jump_If (Not_Equal, Fail);
+            Bind (Good);
+         end;
+      end if;
       if Info.Ctx_Slots > 0 then
          Load_Constant (R8, To_Word (H.Ctx_Count'Address));
          Put_32 (16#81#, 7, Mem (R8), Max_Contexts);

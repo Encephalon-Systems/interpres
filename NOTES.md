@@ -206,11 +206,27 @@ Next, by what leaves the code most: new objects and arrays, natives
 A garbage collector would have to find the values in compiled frames: they
 are all in `Stack` whenever the code has left.
 
-Found by the random programs, in the interpreter too, and not fixed: a
-primitive `this` is not made an object in sloppy code; a `let` read in its
-own initialiser, or in a `switch` that skipped it, is not an error;
-`2 ** 89` prints one digit too many, `2 ** -1074` is 0; and JSON.stringify
-gives null for a read-only array element.
+### Wrong answers put right (2027-01-01)
+
+Random programs compared with Node found these; `tests/values.js` holds them.
+
+- An array made shorter and then longer showed its old elements again in
+  place of holes (`Heap.Set_Element` now empties what it passes over).
+- A loop's `for (const x of ...)` expression was resolved inside the loop's
+  scope but compiled outside it, so a closure in it read the wrong variable.
+- A let, const or class read in its own initialiser, in a `switch` that
+  passed it over, or in the loop's own expression is a ReferenceError: a
+  name has a place (`Ready_At`) from which reads need no check.
+- A primitive `this` is an object in sloppy functions, and a string object
+  has its characters.
+- `**` is fdlibm's algorithm as V8 has it, to the last digit (50,000 of
+  50,000 powers the same); before, about one in ten differed.
+- The shortest digits at a power of two; `Number ("0b")`.
+- `JSON.stringify` uses its second argument, gives `toJSON` the key, and
+  reads array elements that have attributes, as the array methods now do.
+
+Still different from Node: arrays are dense, so an index in the hundreds of
+millions runs out of memory; computed class field names.
 
 ### Deleted properties
 
@@ -277,8 +293,7 @@ tables).
 
 `toFixed` with
 many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
-the engine with STORAGE_ERROR. `**` can differ from V8 in the last
-digit. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
+the engine with STORAGE_ERROR. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
 supported.
 
 No GC; no species (`map` on an Array subclass gives a plain array); typed

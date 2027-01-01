@@ -37,8 +37,164 @@ package body Interpres.Doubles with SPARK_Mode is
    --  arithmetic: NaN exponents, a zero exponent, |base| = 1 with an
    --  infinite exponent, and the infinities and zeros (whose signs follow
    --  an odd integer exponent).
+   --  X ** Y for X finite and over 0 and Y finite and not 0, by fdlibm's
+   --  e_pow (Sun Microsystems, 1993), which V8 uses too: the same operations
+   --  in the same order, so the same last digit. log2 (X) is found as a high
+   --  part T1 and a low part T2, multiplied by Y in two parts, and 2 raised
+   --  to that.
+   function Positive_Power (X, Y : Long_Float) return Long_Float with SPARK_Mode => Off is
+      function F (B : Double_Bits) return Long_Float renames To_Float;
+      function High (V : Long_Float) return Integer_64 is
+        (Integer_64 (Shift_Right (To_Bits (V), 32)) - (if V < 0.0 then 2**32 else 0));
+      function With_High (V : Long_Float; Hi : Integer_64) return Long_Float is
+        (F ((To_Bits (V) and 16#FFFF_FFFF#) or Shift_Left (Unsigned_64 (Hi mod 2**32), 32)));
+      function Top (V : Long_Float) return Long_Float is (F (To_Bits (V) and 16#FFFF_FFFF_0000_0000#));
+
+      L1 : constant Long_Float := F (16#3FE3_3333_3333_3303#);
+      L2 : constant Long_Float := F (16#3FDB_6DB6_DB6F_ABFF#);
+      L3 : constant Long_Float := F (16#3FD5_5555_518F_264D#);
+      L4 : constant Long_Float := F (16#3FD1_7460_A91D_4101#);
+      L5 : constant Long_Float := F (16#3FCD_864A_93C9_DB65#);
+      L6 : constant Long_Float := F (16#3FCA_7E28_4A45_4EEF#);
+      P1 : constant Long_Float := F (16#3FC5_5555_5555_553E#);
+      P2 : constant Long_Float := F (16#BF66_C16C_16BE_BD93#);
+      P3 : constant Long_Float := F (16#3F11_566A_AF25_DE2C#);
+      P4 : constant Long_Float := F (16#BEBB_BD41_C5D2_6BF1#);
+      P5 : constant Long_Float := F (16#3E66_3769_72BE_A4D0#);
+      Lg2     : constant Long_Float := F (16#3FE6_2E42_FEFA_39EF#);
+      Lg2_H   : constant Long_Float := F (16#3FE6_2E43_0000_0000#);
+      Lg2_L   : constant Long_Float := F (16#BE20_5C61_0CA8_6C39#);
+      Cp      : constant Long_Float := F (16#3FEE_C709_DC3A_03FD#);      --  2 / (3 ln 2)
+      Cp_H    : constant Long_Float := F (16#3FEE_C709_E000_0000#);
+      Cp_L    : constant Long_Float := F (16#BE3E_2FE0_145B_01F5#);
+      Ivln2   : constant Long_Float := F (16#3FF7_1547_652B_82FE#);      --  1 / ln 2
+      Ivln2_H : constant Long_Float := F (16#3FF7_1547_6000_0000#);
+      Ivln2_L : constant Long_Float := F (16#3E54_AE0B_F85D_DF44#);
+      Ovt     : constant Long_Float := 8.008_566_259_537_294_437_2E-17;
+      Bp   : constant array (0 .. 1) of Long_Float := [1.0, 1.5];
+      Dp_H : constant array (0 .. 1) of Long_Float := [0.0, F (16#3FE2_B803_4000_0000#)];
+      Dp_L : constant array (0 .. 1) of Long_Float := [0.0, F (16#3E4C_FDEB_43CF_D006#)];
+
+      Too_Large : constant Long_Float := F (Infinity);
+      Ax : Long_Float := X;
+      Ix : Integer_64 := High (X);
+      Iy : constant Integer_64 := High (abs Y);
+      T1, T2, T, U, V, W, R, Z, P_H, P_L : Long_Float;
+      N, K, J, I : Integer_64;
+   begin
+      if Y = 1.0 then
+         return X;
+      elsif Y = -1.0 then
+         return 1.0 / X;
+      elsif Y = 2.0 then
+         return X * X;
+      elsif Y = 0.5 then
+         return Ada.Numerics.Long_Elementary_Functions.Sqrt (X);
+      end if;
+      if Iy > 16#41E0_0000# then                       --  abs Y over 2**31
+         if Ix < 16#3FEF_FFFF# or else (Iy > 16#43F0_0000# and then Ix <= 16#3FEF_FFFF#) then
+            return (if Y < 0.0 then Too_Large else 0.0);
+         elsif Ix > 16#3FF0_0000# or else (Iy > 16#43F0_0000# and then Ix >= 16#3FF0_0000#) then
+            return (if Y > 0.0 then Too_Large else 0.0);
+         end if;
+         --  X is within 2**-20 of 1: log (X) by its first terms.
+         T := Ax - 1.0;
+         W := (T * T) * (0.5 - T * (0.333_333_333_333_333_333_333_3 - T * 0.25));
+         U := Ivln2_H * T;
+         V := T * Ivln2_L - W * Ivln2;
+         T1 := Top (U + V);
+         T2 := V - (T1 - U);
+      else
+         declare
+            Q : Natural range 0 .. 1;
+            Ss, S2, S_H, S_L, T_H, T_L, Z_H, Z_L : Long_Float;
+         begin
+            N := 0;
+            if Ix < 16#0010_0000# then                 --  subnormal
+               Ax := Ax * 2.0**53;
+               N := -53;
+               Ix := High (Ax);
+            end if;
+            N := N + Ix / 2**20 - 16#3FF#;
+            J := Ix mod 2**20;
+            Ix := J + 16#3FF0_0000#;
+            if J <= 16#3_988E# then
+               Q := 0;
+            elsif J < 16#B_B67A# then
+               Q := 1;
+            else
+               Q := 0;
+               N := N + 1;
+               Ix := Ix - 16#0010_0000#;
+            end if;
+            Ax := With_High (Ax, Ix);
+            U := Ax - Bp (Q);
+            V := 1.0 / (Ax + Bp (Q));
+            Ss := U * V;
+            S_H := Top (Ss);
+            T_H := With_High (0.0, Ix / 2 + 16#2000_0000# + 16#0008_0000# + Integer_64 (Q) * 2**18);
+            T_L := Ax - (T_H - Bp (Q));
+            S_L := V * ((U - S_H * T_H) - S_H * T_L);
+            S2 := Ss * Ss;
+            R := S2 * S2 * (L1 + S2 * (L2 + S2 * (L3 + S2 * (L4 + S2 * (L5 + S2 * L6)))));
+            R := R + S_L * (S_H + Ss);
+            S2 := S_H * S_H;
+            T_H := Top (3.0 + S2 + R);
+            T_L := R - ((T_H - 3.0) - S2);
+            U := S_H * T_H;
+            V := S_L * T_H + T_L * Ss;
+            P_H := Top (U + V);
+            P_L := V - (P_H - U);
+            Z_H := Cp_H * P_H;
+            Z_L := Cp_L * P_H + P_L * Cp + Dp_L (Q);
+            T := Long_Float (N);
+            T1 := Top (((Z_H + Z_L) + Dp_H (Q)) + T);
+            T2 := Z_L - (((T1 - T) - Dp_H (Q)) - Z_H);
+         end;
+      end if;
+      U := Top (Y);
+      P_L := (Y - U) * T1 + Y * T2;
+      P_H := U * T1;
+      Z := P_L + P_H;
+      if Z > 1024.0 or else (Z = 1024.0 and then P_L + Ovt > Z - P_H) then
+         return Too_Large;
+      elsif Z < -1075.0 or else (Z = -1075.0 and then P_L <= Z - P_H) then
+         return 0.0;
+      end if;
+      J := High (Z);
+      I := J mod 2**31;
+      N := 0;
+      if I > 16#3FE0_0000# then                        --  take the whole part N out
+         K := I / 2**20 - 16#3FF#;
+         N := J mod 2**32 + 16#0010_0000# / 2**Natural (K + 1);
+         K := (N mod 2**31) / 2**20 - 16#3FF#;
+         T := With_High (0.0, N - N mod (16#0010_0000# / 2**Natural (K)));
+         N := (N mod 2**20 + 2**20) / 2**Natural (20 - K);
+         if J < 0 then
+            N := -N;
+         end if;
+         P_H := P_H - T;
+      end if;
+      T := Top (P_L + P_H);
+      U := T * Lg2_H;
+      V := (P_L - (T - P_H)) * Lg2 + T * Lg2_L;
+      Z := U + V;
+      W := V - (Z - U);
+      T := Z * Z;
+      T1 := Z - T * (P1 + T * (P2 + T * (P3 + T * (P4 + T * P5))));
+      --  fdlibm has (Z * T1) / (T1 - 2) - (W + Z * W). V8 divides by all of it,
+      --  and the last digit is sometimes another: it is V8's that is wanted.
+      R := (Z * T1) / ((T1 - 2.0) - (W + Z * W));
+      Z := 1.0 - (R - Z);
+      J := High (Z) + N * 2**20;
+      if J < 2**20 then
+         --  A subnormal: scaled in two steps, of which only the last rounds.
+         return F (To_Bits (Z) + Unsigned_64'Mod (N + 200) * 2**52) * 2.0**(-200);
+      end if;
+      return With_High (Z, J);
+   end Positive_Power;
+
    function Power (X, Y : Double_Bits) return Double_Bits with SPARK_Mode => Off is
-      use Ada.Numerics.Long_Elementary_Functions;
       function Odd_Integer (V : Double_Bits) return Boolean is
          F : constant Long_Float := To_Float (V);
       begin
@@ -77,12 +233,12 @@ package body Interpres.Doubles with SPARK_Mode is
          return NaN;
       elsif B < 0.0 then
          declare
-            R : constant Long_Float := (abs B) ** E;
+            R : constant Long_Float := Positive_Power (abs B, E);
          begin
             return (if Odd_Integer (Y) then To_Bits (-R) else To_Bits (R));
          end;
       else
-         return To_Bits (B ** E);
+         return To_Bits (Positive_Power (B, E));
       end if;
    end Power;
 
@@ -444,91 +600,97 @@ package body Interpres.Doubles with SPARK_Mode is
          Scale := E;
       end if;
       --  Round Exact to each length in turn; the first that reads back wins
-      --  (17 digits always do).
+      --  (17 digits always do). Below a power of two the doubles are
+      --  twice as close: there the nearest digits may read back as the double
+      --  below, and the next ones up as X.
       for Len in (if Long then 16 else 1) .. 17 loop
-         declare
-            Top   : Digit_Text := [others => '0'];
-            Carry : Boolean;
-            Point : Integer := Exact.Len + Scale;   --  digits before the point
-            Drop  : constant Integer := Exact.Len - Len;
-            Up    : Boolean := False;
-         begin
-            for J in 1 .. Len loop
-               Top (J) := (if Exact.Len - J + 1 >= 1
-                           then Character'Val (Character'Pos ('0') + Natural (Exact.D (Exact.Len - J + 1)))
-                           else '0');
-            end loop;
-            if Drop > 0 then
-               declare
-                  Next  : constant Digit := Exact.D (Drop);
-                  Below : Boolean := False;
-               begin
-                  for J in 1 .. Drop - 1 loop
-                     if Exact.D (J) /= 0 then
-                        Below := True;
-                     end if;
-                  end loop;
-                  Up := Next > 5 or else (Next = 5 and then (Below or else Character'Pos (Top (Len)) mod 2 = 1));
-               end;
-            end if;
-            if Up then
-               Carry := True;
-               for J in reverse 1 .. Len loop
-                  if Carry then
-                     if Top (J) = '9' then
-                        Top (J) := '0';
-                     else
-                        Top (J) := Character'Succ (Top (J));
-                        Carry := False;
-                     end if;
-                  end if;
-               end loop;
-               if Carry then                         --  999 became 1000
-                  Top := [others => '0'];
-                  Top (1) := '1';
-                  Point := Point + 1;
-               end if;
-            end if;
-            --  Read "<digits>e<exponent>" back with the literal reader.
+         for Above in Boolean loop
             declare
-               Exp    : constant Integer := Point - Len;
-               Img    : constant String := Integer'Image (abs Exp);
-               Lit    : Interpres.Lexer.Text (1 .. Len + 2 + Img'Length) := [others => Character'Pos ('0')];
-               P      : Natural := 0;
-               Value  : Double_Bits;
-               Legacy : Boolean;
-               Status : Number_Status;
+               Top   : Digit_Text := [others => '0'];
+               Carry : Boolean;
+               Point : Integer := Exact.Len + Scale;   --  digits before the point
+               Drop  : constant Integer := Exact.Len - Len;
+               Up    : Boolean := False;
             begin
                for J in 1 .. Len loop
-                  P := P + 1;
-                  Lit (P) := Character'Pos (Top (J));
+                  Top (J) := (if Exact.Len - J + 1 >= 1
+                              then Character'Val (Character'Pos ('0') + Natural (Exact.D (Exact.Len - J + 1)))
+                              else '0');
                end loop;
-               P := P + 1;
-               Lit (P) := Character'Pos ('e');
-               P := P + 1;
-               Lit (P) := Character'Pos (if Exp < 0 then '-' else '+');
-               for J in Img'First + 1 .. Img'Last loop
-                  P := P + 1;
-                  Lit (P) := Character'Pos (Img (J));
-               end loop;
-               if Len = 17 then
-                  Value := X;
-                  Status := Ok;
-               else
-                  Numeric_Value (Lit, 1, P, Value, Legacy, Status);
+               if Drop > 0 then
+                  declare
+                     Next  : constant Digit := Exact.D (Drop);
+                     Below : Boolean := False;
+                  begin
+                     for J in 1 .. Drop - 1 loop
+                        if Exact.D (J) /= 0 then
+                           Below := True;
+                        end if;
+                     end loop;
+                     Up := Above or else Next > 5
+                       or else (Next = 5 and then (Below or else Character'Pos (Top (Len)) mod 2 = 1));
+                  end;
                end if;
-               if Status = Ok and then Value = X then
-                  --  Trailing zeros are not digits of s (k is the least).
-                  K := Len;
-                  while K > 1 and then Top (K) = '0' loop
-                     K := K - 1;
+               if Up then
+                  Carry := True;
+                  for J in reverse 1 .. Len loop
+                     if Carry then
+                        if Top (J) = '9' then
+                           Top (J) := '0';
+                        else
+                           Top (J) := Character'Succ (Top (J));
+                           Carry := False;
+                        end if;
+                     end if;
                   end loop;
-                  S := Top;
-                  N := Point;
-                  return;
+                  if Carry then                         --  999 became 1000
+                     Top := [others => '0'];
+                     Top (1) := '1';
+                     Point := Point + 1;
+                  end if;
                end if;
+               --  Read "<digits>e<exponent>" back with the literal reader.
+               declare
+                  Exp    : constant Integer := Point - Len;
+                  Img    : constant String := Integer'Image (abs Exp);
+                  Lit    : Interpres.Lexer.Text (1 .. Len + 2 + Img'Length) := [others => Character'Pos ('0')];
+                  P      : Natural := 0;
+                  Value  : Double_Bits;
+                  Legacy : Boolean;
+                  Status : Number_Status;
+               begin
+                  for J in 1 .. Len loop
+                     P := P + 1;
+                     Lit (P) := Character'Pos (Top (J));
+                  end loop;
+                  P := P + 1;
+                  Lit (P) := Character'Pos ('e');
+                  P := P + 1;
+                  Lit (P) := Character'Pos (if Exp < 0 then '-' else '+');
+                  for J in Img'First + 1 .. Img'Last loop
+                     P := P + 1;
+                     Lit (P) := Character'Pos (Img (J));
+                  end loop;
+                  if Len = 17 then
+                     Value := X;
+                     Status := Ok;
+                  else
+                     Numeric_Value (Lit, 1, P, Value, Legacy, Status);
+                  end if;
+                  if Status = Ok and then Value = X then
+                     --  Trailing zeros are not digits of s (k is the least).
+                     K := Len;
+                     while K > 1 and then Top (K) = '0' loop
+                        K := K - 1;
+                     end loop;
+                     S := Top;
+                     N := Point;
+                     return;
+                  end if;
+               end;
             end;
-         end;
+            exit when (X and Fraction_Bits) /= 0;
+         end loop;
       end loop;
    end Shortest;
 
