@@ -816,6 +816,7 @@ package body Interpres.Regex is
       ----------------------------------------------------------------- code
 
       type Code_Store is array (1 .. Max_Code) of Instruction;
+      pragma Suppress_Initialization (Code_Store);   --  Emit sets each one it gives
       type Code_Access is access Code_Store;
       Code   : Code_Access := new Code_Store;
       C_Len  : Natural := 0;

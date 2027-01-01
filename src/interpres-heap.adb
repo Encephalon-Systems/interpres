@@ -12,12 +12,64 @@ package body Interpres.Heap with SPARK_Mode is
       H.Slot_Count := 0;
       H.Ctx_Count := 0;
       H.Full := False;
+      H.Obj_Run := (0, Max_Objects);
+      H.Str_Run := (0, Max_Strings);
+      H.Shape_Run := (0, Max_Shapes);
+      H.Ctx_Run := (0, Max_Contexts);
+      H.Obj_Used := 0;
+      H.Str_Used := 0;
+      H.Shape_Used := 0;
+      H.Obj_Limit := Max_Objects;
+      H.Str_Limit := Max_Strings;
+      H.Shape_Limit := Max_Shapes;
+      H.Unit_Limit := Max_Units;
+      H.Slot_Limit := Max_Slots - Slot_Margin;
+      H.Due := False;
+      H.Permanent := False;
       if not Zeroed then
+         H.Obj_Marks := [others => 0];
+         H.Str_Marks := [others => 0];
+         H.Shape_Marks := [others => 0];
+         H.Ctx_Marks := [others => 0];
+         H.Unit_Bits := [others => 0];
+         H.Slot_Bits := [others => 0];
          H.Atoms := [others => 0];
          H.Links := [others => 0];
          H.Lookups := [others => <>];
       end if;
    end Reset;
+
+   --  The next number of R, which the caller then counts. A run used up is
+   --  followed by the next free numbers; N is 0 when there are none.
+   procedure Next_Run (R : in out Run; Marks : Mark_Array; Count : Natural; N : out Natural) is
+      First : Natural := R.Stop + 1;
+      Last  : Natural;
+   begin
+      while First <= Count and then Marks (First) /= 0 loop
+         First := First + 1;
+      end loop;
+      if First > Marks'Last then
+         N := 0;
+         return;
+      end if;
+      Last := First;
+      while Last < Count and then Marks (Last + 1) = 0 loop
+         Last := Last + 1;
+      end loop;
+      R := (Last => First, Stop => (if Last >= Count then Marks'Last else Last));
+      N := First;
+   end Next_Run;
+
+   procedure Take (R : in out Run; Marks : Mark_Array; Count : Natural; N : out Natural) with Inline;
+   procedure Take (R : in out Run; Marks : Mark_Array; Count : Natural; N : out Natural) is
+   begin
+      if R.Last < R.Stop then
+         R.Last := R.Last + 1;
+         N := R.Last;
+      else
+         Next_Run (R, Marks, Count, N);
+      end if;
+   end Take;
 
    ------------------------------------------------------------------------
    --  Strings
@@ -25,14 +77,19 @@ package body Interpres.Heap with SPARK_Mode is
 
    procedure New_Entry (H : in out Store; First : Positive; Len : Natural; S : out String_Id) is
    begin
-      if H.Str_Count = Max_Strings then
+      Take (H.Str_Run, H.Str_Marks, H.Str_Count, S);
+      if S = 0 then
          H.Full := True;
-         S := 0;
          return;
       end if;
-      H.Str_Count := H.Str_Count + 1;
-      H.Strings (H.Str_Count) := (First => First, Length => Len, others => <>);
-      S := H.Str_Count;
+      if S > H.Str_Count then
+         H.Str_Count := S;
+      end if;
+      H.Str_Used := H.Str_Used + 1;
+      if H.Str_Used > H.Str_Limit or else H.Unit_Count > H.Unit_Limit then
+         H.Due := True;
+      end if;
+      H.Strings (S) := (First => First, Length => Len, Permanent => H.Permanent, others => <>);
    end New_Entry;
 
    procedure Make_String (H : in out Store; U : Unit_Array; S : out String_Id) is
@@ -317,6 +374,9 @@ package body Interpres.Heap with SPARK_Mode is
          return;
       elsif H.Strings (S).Interned then
          A := S;
+         if H.Permanent then
+            H.Strings (A).Permanent := True;
+         end if;
          return;
       end if;
       Hash_String (H, S, V);
@@ -332,6 +392,9 @@ package body Interpres.Heap with SPARK_Mode is
                return;
             elsif H.Strings (Here).Hash = V and then Same_String (H, Here, S) then
                A := Here;
+               if H.Permanent then
+                  H.Strings (A).Permanent := True;
+               end if;
                return;
             end if;
          end;
@@ -356,6 +419,9 @@ package body Interpres.Heap with SPARK_Mode is
                exit when H.Atoms (B) = 0;
                if H.Strings (H.Atoms (B)).Hash = V and then Equals_Text (H, H.Atoms (B), T) then
                   A := H.Atoms (B);
+                  if H.Permanent then
+                     H.Strings (A).Permanent := True;
+                  end if;
                   return;
                end if;
                B := (B + 1) mod Atom_Buckets;
@@ -366,6 +432,33 @@ package body Interpres.Heap with SPARK_Mode is
       Intern (H, S, A);
    end Intern;
 
+   --  In an open table, the entry at Hole is gone and Home is where the one
+   --  at Here would best be: it can move to Hole unless Home comes after Hole.
+   function May_Fill (Hole, Here, Home : Natural) return Boolean is
+     (if Hole <= Here then Home <= Hole or else Home > Here else Home <= Hole and then Home > Here);
+
+   procedure Forget_Atom (H : in out Store; A : Atom) is
+      Hole : Natural := Natural (H.Strings (A).Hash mod Atom_Buckets);
+      Here : Natural;
+   begin
+      while H.Atoms (Hole) /= A loop
+         if H.Atoms (Hole) = 0 then
+            return;
+         end if;
+         Hole := (Hole + 1) mod Atom_Buckets;
+      end loop;
+      Here := Hole;
+      loop
+         Here := (Here + 1) mod Atom_Buckets;
+         exit when H.Atoms (Here) = 0;
+         if May_Fill (Hole, Here, Natural (H.Strings (H.Atoms (Here)).Hash mod Atom_Buckets)) then
+            H.Atoms (Hole) := H.Atoms (Here);
+            Hole := Here;
+         end if;
+      end loop;
+      H.Atoms (Hole) := 0;
+   end Forget_Atom;
+
    ------------------------------------------------------------------------
    --  Shapes
    ------------------------------------------------------------------------
@@ -373,6 +466,51 @@ package body Interpres.Heap with SPARK_Mode is
    function Link_Hash (Base : Shape_Id; Key : Atom; Flags : Natural) return Natural is
      (Natural ((Unsigned_64 (Base) * 2_654_435_761 + Unsigned_64 (Key) * 40_503 + Unsigned_64 (Flags))
                mod Shape_Links));
+
+   --  Where S's search starts in Links.
+   function Link_Home (H : Store; S : Shape_Id) return Natural is
+     (if H.Shapes (S).Key = 0 then Link_Hash (0, 0, 16 + H.Shapes (S).Proto)
+      else Link_Hash (H.Shapes (S).Parent, H.Shapes (S).Key,
+                      Boolean'Pos (H.Shapes (S).Enumerable) + 2 * Boolean'Pos (H.Shapes (S).Writable)
+                      + 4 * Boolean'Pos (H.Shapes (S).Configurable) + 8 * Boolean'Pos (H.Shapes (S).Accessor)));
+
+   procedure Forget_Shape (H : in out Store; S : Shape_Id) is
+      Hole : Natural := Link_Home (H, S);
+      Here : Natural;
+   begin
+      while H.Links (Hole) /= S loop
+         if H.Links (Hole) = 0 then
+            return;
+         end if;
+         Hole := (Hole + 1) mod Shape_Links;
+      end loop;
+      Here := Hole;
+      loop
+         Here := (Here + 1) mod Shape_Links;
+         exit when H.Links (Here) = 0;
+         if May_Fill (Hole, Here, Link_Home (H, H.Links (Here))) then
+            H.Links (Hole) := H.Links (Here);
+            Hole := Here;
+         end if;
+      end loop;
+      H.Links (Hole) := 0;
+   end Forget_Shape;
+
+   procedure New_Shape (H : in out Store; S : out Shape_Id) is
+   begin
+      Take (H.Shape_Run, H.Shape_Marks, H.Shape_Count, S);
+      if S = 0 then
+         H.Full := True;
+         return;
+      end if;
+      if S > H.Shape_Count then
+         H.Shape_Count := S;
+      end if;
+      H.Shape_Used := H.Shape_Used + 1;
+      if H.Shape_Used > H.Shape_Limit then
+         H.Due := True;
+      end if;
+   end New_Shape;
 
    procedure Root (H : in out Store; Proto : Object_Id; S : out Shape_Id) is
       B : Natural;
@@ -388,15 +526,12 @@ package body Interpres.Heap with SPARK_Mode is
             Here : constant Shape_Id := H.Links (B);
          begin
             if Here = 0 then
-               if H.Shape_Count = Max_Shapes then
-                  H.Full := True;
+               New_Shape (H, S);
+               if S = 0 then
                   return;
                end if;
-               H.Shape_Count := H.Shape_Count + 1;
-               H.Shapes (H.Shape_Count) := (Parent => 0, Proto => Proto, Key => 0, Slot => 0, Count => 0,
-                                            others => <>);
-               H.Links (B) := H.Shape_Count;
-               S := H.Shape_Count;
+               H.Shapes (S) := (Parent => 0, Proto => Proto, Key => 0, Slot => 0, Count => 0, others => <>);
+               H.Links (B) := S;
                if Proto in 1 .. H.Obj_Count then
                   H.Objects (Proto).Root := S;
                end if;
@@ -461,20 +596,18 @@ package body Interpres.Heap with SPARK_Mode is
             Here : constant Shape_Id := H.Links (B);
          begin
             if Here = 0 then
-               if H.Shape_Count = Max_Shapes then
-                  H.Full := True;
+               New_Shape (H, S);
+               if S = 0 then
                   return;
                end if;
-               H.Shape_Count := H.Shape_Count + 1;
-               H.Shapes (H.Shape_Count) :=
+               H.Shapes (S) :=
                  (Parent => Base, Proto => (if Base = 0 then 0 else H.Shapes (Base).Proto), Key => Key,
                   Slot => (if Base = 0 then 0 else H.Shapes (Base).Count),
                   Count => (if Base = 0 then 1 else H.Shapes (Base).Count + 1),
                   Enumerable => Enumerable, Writable => Writable, Configurable => Configurable,
                   Accessor => Accessor, Jump => Jump_Of (H, Base), Same_Key => H.Strings (Key).Shapes);
-               H.Strings (Key).Shapes := H.Shape_Count;
-               H.Links (B) := H.Shape_Count;
-               S := H.Shape_Count;
+               H.Strings (Key).Shapes := S;
+               H.Links (B) := S;
                return;
             elsif H.Shapes (Here).Parent = Base and then H.Shapes (Here).Key = Key
               and then H.Shapes (Here).Enumerable = Enumerable and then H.Shapes (Here).Writable = Writable
@@ -540,14 +673,19 @@ package body Interpres.Heap with SPARK_Mode is
 
    procedure New_Object (H : in out Store; Class : Object_Class; Proto : Object_Id; O : out Object_Id) is
    begin
-      O := 0;
-      if H.Obj_Count = Max_Objects then
+      Take (H.Obj_Run, H.Obj_Marks, H.Obj_Count, O);
+      if O = 0 then
          H.Full := True;
          return;
       end if;
-      H.Obj_Count := H.Obj_Count + 1;
-      H.Objects (H.Obj_Count) := (Class => Class, Proto => Proto, others => <>);
-      O := H.Obj_Count;
+      if O > H.Obj_Count then
+         H.Obj_Count := O;
+      end if;
+      H.Obj_Used := H.Obj_Used + 1;
+      if H.Obj_Used > H.Obj_Limit then
+         H.Due := True;
+      end if;
+      H.Objects (O) := (Class => Class, Proto => Proto, others => <>);
       declare
          R : Shape_Id;
       begin
@@ -763,6 +901,9 @@ package body Interpres.Heap with SPARK_Mode is
          H.Slots (K) := Fill;
       end loop;
       H.Slot_Count := H.Slot_Count + N;
+      if H.Slot_Count > H.Slot_Limit then
+         H.Due := True;
+      end if;
    end Reserve;
 
    procedure Delete_Own (H : in out Store; O : Object_Id; Key : Atom) is
@@ -892,6 +1033,7 @@ package body Interpres.Heap with SPARK_Mode is
             then
                --  The object's slots end the pool: grow in place.
                H.Slot_Count := H.Slot_Count + (New_Cap - Used);
+               H.Due := H.Due or else H.Slot_Count > H.Slot_Limit;
                H.Objects (O).Capacity := New_Cap;
             else
                Reserve (H, New_Cap, First);
@@ -949,6 +1091,7 @@ package body Interpres.Heap with SPARK_Mode is
                H.Slots (K) := Empty_Value;
             end loop;
             H.Slot_Count := H.Slot_Count + (New_Cap - Cap);
+            H.Due := H.Due or else H.Slot_Count > H.Slot_Limit;
          else
             Reserve (H, New_Cap, First);
             if First = 0 then
@@ -1008,19 +1151,21 @@ package body Interpres.Heap with SPARK_Mode is
       First : Slot_Index := 0;
    begin
       C := 0;
-      if H.Ctx_Count = Max_Contexts then
-         H.Full := True;
-         return;
-      end if;
       if Count > 0 then
          Reserve (H, Count, First, Undefined_Value);
          if First = 0 then
             return;
          end if;
       end if;
-      H.Ctx_Count := H.Ctx_Count + 1;
-      H.Contexts (H.Ctx_Count) := (Parent => Parent, Slots => First, Count => Count);
-      C := H.Ctx_Count;
+      Take (H.Ctx_Run, H.Ctx_Marks, H.Ctx_Count, C);
+      if C = 0 then
+         H.Full := True;
+         return;
+      end if;
+      if C > Max_Contexts / 4 * 3 and then H.Slot_Limit < Max_Slots - Slot_Margin then
+         H.Due := True;
+      end if;
+      H.Contexts (C) := (Parent => Parent, Slots => First, Count => Count);
    end New_Context;
 
    procedure Reserve_Slots (H : in out Store; N : Natural; First : out Slot_Index) is

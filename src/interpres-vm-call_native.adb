@@ -12,6 +12,14 @@ is
 
    type Units_Access is access Unit_Array;
    type Piece_List is array (Positive range <>) of Units_Access;
+   procedure Free is new Ada.Unchecked_Deallocation (Unit_Array, Units_Access);
+
+   procedure Free_All (L : in out Piece_List) is
+   begin
+      for P of L loop
+         Free (P);
+      end loop;
+   end Free_All;
 
    Nothing : constant Unit_Array (1 .. 0) := [others => 0];
 
@@ -749,12 +757,23 @@ is
                end if;
                if Is_Arr and then N > 6 and then Index_Pieces = N then
                   declare
-                     G : constant Piece_List := Group (Output (1 .. N), All_Num, Indent);
+                     G : Piece_List := Group (Output (1 .. N), All_Num, Indent);
                   begin
-                     return Reduce (G, Prefix, Open, Close, Depth, Indent, G'Length /= N);
+                     return R : constant Unit_Array :=
+                       Reduce (G, Prefix, Open, Close, Depth, Indent, G'Length /= N)
+                     do
+                        if G (G'First) /= Output (1) then
+                           Free_All (G);        --  rows of its own, not Output itself
+                        end if;
+                        Free_All (Output (1 .. N));
+                     end return;
                   end;
                end if;
-               return Reduce (Output (1 .. N), Prefix, Open, Close, Depth, Indent, False);
+               return R : constant Unit_Array :=
+                 Reduce (Output (1 .. N), Prefix, Open, Close, Depth, Indent, False)
+               do
+                  Free_All (Output (1 .. N));
+               end return;
             end;
          end;
       end;
@@ -787,9 +806,10 @@ is
       K    : Positive := 1;
 
       procedure Append (U : Unit_Array) is
-         Old : constant Units_Access := Line;
+         Old : Units_Access := Line;
       begin
          Line := new Unit_Array'(Old.all & U);
+         Free (Old);
       end Append;
    begin
       --  A format string: %s %d %i %f %o %O %j %%.
@@ -876,6 +896,7 @@ is
          Make_String (H.all, Line.all, S);
          Ada.Text_IO.Put_Line (To_UTF8 (H.all, S));
       end;
+      Free (Line);
    end Console_Log;
 
    ------------------------------------------------------------------------
@@ -1034,6 +1055,7 @@ is
                            Stringify (E, V, Key, (if Is_Arr then K else -1), Change, Only, Gap, Inner, P, S);
                         end if;
                         if Pending then
+                           Free_All (Parts (1 .. N));
                            JSON_Depth := JSON_Depth - 1;
                            Skip := True;
                            return;
@@ -1045,6 +1067,7 @@ is
                            N := N + 1;
                            Parts (N) := new Unit_Array'(JSON_Quote (Units (Key))
                                                         & Unit_String ((if Gap'Length > 0 then ": " else ":")) & P.all);
+                           Free (P);
                         end if;
                      end;
                   end loop;
@@ -1061,6 +1084,7 @@ is
                                                  & Join (Parts (1 .. N), Unit_String (",") & [1 => 10] & Inner)
                                                  & [1 => 10] & Indent & Close);
                      end if;
+                     Free_All (Parts (1 .. N));
                   end;
                end;
             end;
@@ -3762,7 +3786,12 @@ begin
                      K   : Natural := 0;
                      Ign : Value;
                      KV  : Value;
+                     It  : Object_Id;
                   begin
+                     --  An iterator over it, so that the collector leaves the
+                     --  entries where they are. It counts them too: it is in use.
+                     New_Object (H.all, Iterator_Object, Set_Iterator_Proto, It);
+                     H.Objects (It).This_Value := This;
                      while K < H.Objects (H.Objects (M).Target).Length and then not Pending loop
                         KV := Element (H.all, H.Objects (M).Target, K);
                         if KV.Kind /= Empty then
@@ -3770,7 +3799,8 @@ begin
                                        [(if Pairs then Element (H.all, H.Objects (M).Home, K) else KV), KV, This],
                                        Ign);
                         end if;
-                        K := K + 1;
+                        K := H.Objects (It).Native + 1;
+                        H.Objects (It).Native := K;
                      end loop;
                   end;
                when others =>
@@ -3898,40 +3928,31 @@ begin
             S   : constant String_Id := This_String;
             Ndl : constant Unit_Array := Units (Arg_String (1));
             L   : constant Natural := Length (H.all, S);
+            --  The position first: it may run script, and the units may move.
+            Pos : constant Long_Float :=
+              (if Arg (2).Kind in Undefined | Empty
+               then (if Id = N_Str_Ends_With or else Id = N_Str_Last_Index_Of then Long_Float (L) else 0.0)
+               else Arg_Number (2));
+            P   : constant Natural :=
+              (if Id = N_Str_Last_Index_Of and then Pos /= Pos then L
+               else Relative (Long_Long_Integer'Max (0, To_Integer (Pos)), L));
             F   : constant Natural := H.Strings (S).First;
-            Hay : Unit_Array renames H.Units (F .. F + L - 1);   --  a string's units never move
+            Hay : Unit_Array renames H.Units (F .. F + L - 1);
          begin
             if Pending then
                return;
             end if;
             case Id is
                when N_Str_Index_Of =>
-                  R := Int_Value (Long_Long_Integer (Index_In (Hay, Ndl, Relative (Long_Long_Integer'Max (0,
-                    Arg_Integer (1 + 1)), L))));
+                  R := Int_Value (Long_Long_Integer (Index_In (Hay, Ndl, P)));
                when N_Str_Last_Index_Of =>
-                  declare
-                     From : constant Long_Float := Arg_Number (2);
-                  begin
-                     R := Int_Value (Long_Long_Integer
-                                       (Last_Index_In (Hay, Ndl, (if From /= From then L
-                                                                  else Relative (Long_Long_Integer'Max (0,
-                                                                    To_Integer (From)), L)))));
-                  end;
+                  R := Int_Value (Long_Long_Integer (Last_Index_In (Hay, Ndl, P)));
                when N_Str_Includes =>
-                  R := Bool (Index_In (Hay, Ndl, Relative (Long_Long_Integer'Max (0, Arg_Integer (2)), L)) >= 0);
+                  R := Bool (Index_In (Hay, Ndl, P) >= 0);
                when N_Str_Starts_With =>
-                  declare
-                     P : constant Natural := Relative (Long_Long_Integer'Max (0, Arg_Integer (2)), L);
-                  begin
-                     R := Bool (P + Ndl'Length <= L and then Hay (F + P .. F + P + Ndl'Length - 1) = Ndl);
-                  end;
+                  R := Bool (P + Ndl'Length <= L and then Hay (F + P .. F + P + Ndl'Length - 1) = Ndl);
                when others =>
-                  declare
-                     E : constant Natural := Relative (Long_Long_Integer'Max (0, Arg_Integer (2,
-                       Long_Long_Integer (L))), L);
-                  begin
-                     R := Bool (Ndl'Length <= E and then Hay (F + E - Ndl'Length .. F + E - 1) = Ndl);
-                  end;
+                  R := Bool (Ndl'Length <= P and then Hay (F + P - Ndl'Length .. F + P - 1) = Ndl);
             end case;
          end;
       when N_Str_Slice =>
@@ -4667,6 +4688,7 @@ begin
             end if;
             Stringify (Arg (1), Holder, A_Empty, -1, Change, Only, Gap, Nothing, P, Skip);
             R := (if Skip or else Pending then Undefined_Value else New_Units (P.all));
+            Free (P);
          end;
       when N_JSON_Parse =>
          JSON_Parse (Units (Arg_String (1)), R);

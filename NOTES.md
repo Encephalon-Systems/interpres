@@ -203,8 +203,8 @@ proved: a fault in the code could write anywhere.
 
 Next, by what leaves the code most: new objects and arrays, natives
 (`charCodeAt`, `Math`), constructors, and caches of more than one shape.
-A garbage collector would have to find the values in compiled frames: they
-are all in `Stack` whenever the code has left.
+The collector finds the values of compiled frames in `Stack`: they are all
+there whenever the code has left.
 
 ### Wrong answers put right (2027-01-01)
 
@@ -275,19 +275,40 @@ and Spanish, each checked against Node's own strings) and `lib/node/*`
 (assert, test, path, url, and fs READ-ONLY: a script may read a file and
 never write one or run a program; `writeFileSync` and the rest throw).
 
-### Memory (no garbage collector yet)
+### The garbage collector (2027-01-01)
 
-Nothing is reclaimed while a script runs. The heap is fixed tables touched
-only as used (an empty script: 11 MB); the tables were made four times
-larger so the fuzz and window files finish (about 1.3 GB at the peak).
-"out of memory" now names the table that filled. Fixed on the way: every
-regex match allocated (and initialised) a 12 MB backtrack stack and never
-freed it, and every compile leaked its scratch tables; loading Firmamentum
-went from 864 MB to 132 MB, the fetching tests from over 12 GB to 140 MB.
+`src/interpres-vm-collect.adb`: mark, free, pack. It runs between two
+instructions when the heap says it is `Due` (a table has as much again as
+the last collection left in it, and at least 32 MB or so).
 
-Heavy runs go under `systemd-run --user --scope -p MemoryMax=8G
--p MemorySwapMax=0` (`ulimit -v` is useless here: it counts the untouched
-tables).
+- **Numbers stay.** Objects, strings, shapes and contexts keep their
+  numbers; freed ones are given out again in runs (`Heap.Run`), so giving
+  one out is still an addition, in compiled code too.
+- **The pools are packed.** Units and slots slide down. A place in a pool
+  (`Strings (S).First`, `Objects (O).Slots`) holds only until script can
+  run: a built-in must read it again after any call, `Get` or conversion,
+  and must not keep a view of a string's units over one.
+- **Roots.** The VM's tables exactly; the machine's stack by looking at
+  every word (a built-in's own variables). A new table at package level that
+  holds values must be added to `Mark_Roots`.
+- **Atoms and shapes** are freed too, but for what the program's code names
+  (`Permanent`) and the inline caches know.
+- **WeakMap and WeakSet** let go of their entries; a Map or Set that is
+  mostly deleted entries is tightened unless something is walking it.
+- BigInts, compiled patterns and coroutines nothing can resume are freed.
+  Symbols are not (65,536 of them at most).
+
+`INTERPRES_GC=log` prints a line for each collection, `off` turns it off,
+and a number N collects at every Nth chance and stops when something in use
+was freed: run the tests with it after any change here. `tests/gc.js` makes
+more of each kind of thing than the tables hold. Planted mistakes (a root
+left out, a table not cleaned: 8 of them) are all caught by it or by N.
+
+One built-in that fills a table by itself still ends in "out of memory",
+which names the table: nothing is collected inside one.
+
+The heap is fixed tables touched only as used (an empty script: about
+16 MB).
 
 ### Known gaps
 
@@ -296,7 +317,7 @@ many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
 the engine with STORAGE_ERROR. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
 supported.
 
-No GC; no species (`map` on an Array subclass gives a plain array); typed
+No species (`map` on an Array subclass gives a plain array); typed
 arrays are a JavaScript stand-in (`Uint8Array extends Array`); no async
 generators; `return()` on a generator skips its `finally`; Intl beyond
 English is only relative time.

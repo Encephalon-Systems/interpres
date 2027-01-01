@@ -279,6 +279,9 @@ package body Jit is
    function Home (D : Integer) return Operand is (Mem (R13, (D - Origin) * Value_Size));
    function Local (R : Natural) return Operand is (Mem (R12, R * Value_Size));
    function Cache_At (C : Natural) return Operand is (Mem (RDI, C * Cache_Size));
+   --  One of the heap's counts, which are just before H.Slots (RBX).
+   function Near (A : System.Address) return Operand is
+     (Mem (RBX, -Integer (Zeroth (H.Slots'Address, Value_Size) - To_Word (A))));
    function Known_Kind (R : Natural) return Integer is (if R <= Max_Known then Known (R) else Unknown);
 
    function Place_Of (E : Item) return Operand is
@@ -1348,12 +1351,16 @@ package body Jit is
          end;
       end if;
       if Info.Ctx_Slots > 0 then
-         Load_Constant (R8, To_Word (H.Ctx_Count'Address));
-         Put_32 (16#81#, 7, Mem (R8), Max_Contexts);
+         if Info.Ctx_Slots > Slot_Margin then
+            Jump (Fail);
+         end if;
+         Move (R8, Near (H.Ctx_Run.Last'Address), False);
+         Compare (R8, Near (H.Ctx_Run.Stop'Address));
          Jump_If (Above_Equal, Fail);
-         Load_Constant (R8, To_Word (H.Slot_Count'Address));
-         Put_32 (16#81#, 7, Mem (R8), Max_Slots - Info.Ctx_Slots);
-         Jump_If (Above, Fail);
+         --  Past the limit the interpreter has to collect.
+         Move (R8, Near (H.Slot_Count'Address), False);
+         Compare (R8, Near (H.Slot_Limit'Address));
+         Jump_If (Above_Equal, Fail);
       end if;
 
       Add_Constant (RBP, Frame_Size);
@@ -1439,14 +1446,12 @@ package body Jit is
       Move (R14, Mem (RSI, An_Object.Context'Position), False);
       if Info.Ctx_Slots > 0 then
          --  A new context under it: RAX its number, RCX its first slot.
-         Load_Constant (R8, To_Word (H.Ctx_Count'Address));
-         Move (RAX, Mem (R8), False);
+         Move (RAX, Near (H.Ctx_Run.Last'Address), False);
          Put_8 (16#83#, 0, Reg (RAX), 1);
-         Store (Mem (R8), RAX, False);
-         Load_Constant (R8, To_Word (H.Slot_Count'Address));
-         Move (RCX, Mem (R8), False);
+         Store (Near (H.Ctx_Run.Last'Address), RAX, False);
+         Move (RCX, Near (H.Slot_Count'Address), False);
          Put_8 (16#83#, 0, Reg (RCX), 1);
-         Put_32 (16#81#, 0, Mem (R8), Info.Ctx_Slots);
+         Put_32 (16#81#, 0, Near (H.Slot_Count'Address), Info.Ctx_Slots);
          Move (RDX, Reg (RAX), False);
          Times (RDX, Context_Size);
          Plus (RDX, Reg (R11), True);

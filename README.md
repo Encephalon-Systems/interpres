@@ -19,8 +19,9 @@ an interpreter, with an optional JIT for x86-64 (a prototype, off unless
     [Firmamentum](https://github.com/Encephalon-Systems/firmamentum)
     with Node's exact results. The other two need an HTTP server and
     child processes, which a JavaScript engine does not provide.
-- **Not yet:** a garbage collector (memory is held until exit), and
-  proofs beyond the text layer. The plan and its levels (Silver,
+  - A garbage collector frees what a script can no longer reach, so
+    long-running scripts stay in bounded memory.
+- **Not yet:** proofs beyond the text layer. The plan and its levels (Silver,
   Gold, Platinum) are in [NOTES.md](NOTES.md).
 
 ## Building

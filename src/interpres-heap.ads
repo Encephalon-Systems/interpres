@@ -1,6 +1,11 @@
 --  The engine's memory, built for speed: every kind of thing in an arena
---  of its own, numbered from 1 (0 is none). Nothing is freed yet; a full
---  arena sets Full, and the script stops with an error, never an overrun.
+--  of its own, numbered from 1 (0 is none). A full arena sets Full, and the
+--  script stops with an error, never an overrun.
+--
+--  What the script can no longer reach is given back by the VM's collector
+--  (interpres-vm-collect.adb): things keep their numbers, and freed numbers
+--  are given out again in runs (see Run); the unit pool and the slot pool
+--  are packed, so a place in them holds only until the next collection.
 --
 --  - A value is 16 bytes: its kind and a 64-bit payload (a double's bits,
 --    or the number of a string or an object).
@@ -79,6 +84,7 @@ package Interpres.Heap with SPARK_Mode is
       Interned : Boolean := False;   --  it is the atom of its text
       Built    : Boolean := False;   --  Concat made it: it may be appended to again
       Room     : Natural := 0;       --  units kept free after it, for the next append to it
+      Permanent : Boolean := False;  --  the program holds it: never freed
       Shapes   : Shape_Id := 0;      --  an atom: the newest shape that adds it as a key (see Find_Key)
    end record;
    type String_Table is array (1 .. Max_Strings) of String_Entry;
@@ -171,6 +177,7 @@ package Interpres.Heap with SPARK_Mode is
       Index_Props  : Boolean := False;          --  an array with an element that is a property (attributes)
       No_Name      : Boolean := False;          --  a function whose name was deleted
       No_Length    : Boolean := False;          --  ... whose length was
+      Walked       : Boolean := False;          --  a Map or Set with an iterator (while collecting)
       Root         : Shape_Id := 0;             --  the root shape of the objects it is the prototype of (0: none)
    end record;
    type Object_Table is array (1 .. Max_Objects) of Object;
@@ -191,6 +198,30 @@ package Interpres.Heap with SPARK_Mode is
    --  The heap
    ------------------------------------------------------------------------
 
+   --  The collector's mark for each number: 0 for a free one, and for one
+   --  given out since the last collection.
+   type Mark_Array is array (Positive range <>) of Unsigned_8;
+   pragma Suppress_Initialization (Mark_Array);
+   --  Numbers are given out one after another, Last + 1 .. Stop: the free
+   --  ones between two in use, or the whole table at first.
+   type Run is record
+      Last : Natural := 0;
+      Stop : Natural := 0;
+   end record;
+   --  A number that was given out and not freed.
+   function In_Use (R : Run; Marks : Mark_Array; N : Natural) return Boolean is
+     (N in Marks'Range and then (N <= R.Last or else Marks (N) /= 0));
+
+   --  One bit for each unit or slot, by words of 64, and how many are in
+   --  use before each word: where packing moves each one to.
+   type Bit_Array is array (Natural range <>) of Unsigned_64;
+   pragma Suppress_Initialization (Bit_Array);
+   type Base_Array is array (Natural range <>) of Natural;
+   pragma Suppress_Initialization (Base_Array);
+
+   --  Slots kept back from the limit, for what compiled code takes at once.
+   Slot_Margin : constant := 2**16;
+
    type Store is record
       Units       : Unit_Pool;
       Unit_Count  : Natural range 0 .. Max_Units := 0;
@@ -206,11 +237,34 @@ package Interpres.Heap with SPARK_Mode is
       Proto_Epoch : Unsigned_64 := 1;
       Objects     : Object_Table;
       Obj_Count   : Object_Id := 0;
-      Slots       : Slot_Pool;
+      --  Compiled code reads and writes these four, by their distance from Slots.
       Slot_Count  : Slot_Index := 0;
+      Slot_Limit  : Natural := Max_Slots - Slot_Margin;    --  a collection is due past it
+      Ctx_Run     : Run;
+      Slots       : Slot_Pool;
       Contexts    : Context_Table;
-      Ctx_Count   : Context_Id := 0;
+      Ctx_Count   : Context_Id := 0;         --  the highest in use at the last collection
       Full        : Boolean := False;
+
+      --  The counts above are the highest numbers ever in use; these say
+      --  which are free, and when to collect.
+      Obj_Run, Str_Run, Shape_Run : Run;
+      Due         : Boolean := False;        --  a collection is wanted (the VM does it between instructions)
+      Permanent   : Boolean := False;        --  strings made and interned now are never freed
+      Obj_Used, Str_Used, Shape_Used    : Natural := 0;     --  in use, or given out since
+      Obj_Limit   : Natural := Max_Objects;
+      Str_Limit   : Natural := Max_Strings;
+      Shape_Limit : Natural := Max_Shapes;
+      Unit_Limit  : Natural := Max_Units;
+      Obj_Marks   : Mark_Array (1 .. Max_Objects);
+      Str_Marks   : Mark_Array (1 .. Max_Strings);
+      Shape_Marks : Mark_Array (1 .. Max_Shapes);
+      Ctx_Marks   : Mark_Array (1 .. Max_Contexts);
+      Unit_Bits   : Bit_Array (0 .. Max_Units / 64);
+      Unit_Base   : Base_Array (0 .. Max_Units / 64);
+      Slot_Bits   : Bit_Array (0 .. Max_Slots / 64);
+      Slot_Base   : Base_Array (0 .. Max_Slots / 64);
+      Work        : Base_Array (1 .. Max_Objects + Max_Contexts);   --  found, and not looked through yet
    end record;
 
    --  Empty the heap (the arenas' contents are not cleared: counts only).
@@ -239,6 +293,10 @@ package Interpres.Heap with SPARK_Mode is
    function Equals_Text (H : Store; A : String_Id; T : String) return Boolean;
    function Less_String (H : Store; A, B : String_Id) return Boolean;
    function To_UTF8 (H : Store; S : String_Id) return String;
+
+   --  Take a dead atom or shape out of its table.
+   procedure Forget_Atom (H : in out Store; A : Atom);
+   procedure Forget_Shape (H : in out Store; S : Shape_Id);
 
    --  The atom of S's text.
    procedure Intern (H : in out Store; S : String_Id; A : out Atom);

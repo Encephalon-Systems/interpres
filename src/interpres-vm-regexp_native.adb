@@ -88,7 +88,6 @@ is
       P  : constant Pattern_Access := Prog (O);
       F  : constant Flag_Set := Flags_Of (P.all);
       GY : constant Boolean := F.Global or else F.Sticky;
-      SF : constant Natural := H.Strings (S).First;
       SL : constant Natural := Length (H.all, S);
       LI : Natural := Last_Index (O);
       Caps : Capture_Array (0 .. 2 * Groups (P.all) + 1);
@@ -108,7 +107,7 @@ is
          return;
       end if;
       --  The units themselves, not a copy: a match runs no script.
-      Match (P.all, H.Units (SF .. SF + SL - 1), LI, F.Sticky, Caps, Found, Too_Long);
+      Match (P.all, H.Units (H.Strings (S).First .. H.Strings (S).First + SL - 1), LI, F.Sticky, Caps, Found, Too_Long);
       if Too_Long then
          Throw_Range ("Maximum call stack size exceeded (regular expression backtracking)");
          return;
@@ -237,29 +236,33 @@ is
                           Groups_V : Value; Rep : Unit_Array) return Unit_Array
    is
       M    : constant Unit_Array := Units (Matched);
-      SF   : constant Natural := H.Strings (S).First;
       SL   : constant Natural := Length (H.all, S);
-      Src  : Unit_Array renames H.Units (SF .. SF + SL - 1);
       NCap : constant Natural := (if Caps = 0 then 0 else H.Objects (Caps).Length);
-      Tail_At : constant Natural := Natural'Min (Src'Length, Position + M'Length);
+      Tail_At : constant Natural := Natural'Min (SL, Position + M'Length);
       Buf  : Unit_Array (1 .. Rep'Length * 2 + 16);
       Len  : Natural := 0;
       type Units_Ptr is access Unit_Array;
       Acc  : Units_Ptr := new Unit_Array'(Nothing);
       K    : Natural := Rep'First;
+      procedure Free is new Ada.Unchecked_Deallocation (Unit_Array, Units_Ptr);
 
       procedure Flush is
+         Old : Units_Ptr := Acc;
       begin
          if Len > 0 then
-            Acc := new Unit_Array'(Acc.all & Buf (1 .. Len));
+            Acc := new Unit_Array'(Old.all & Buf (1 .. Len));
+            Free (Old);
             Len := 0;
          end if;
       end Flush;
 
       procedure Add (U : Unit_Array) is
+         Old : Units_Ptr;
       begin
          Flush;
-         Acc := new Unit_Array'(Acc.all & U);
+         Old := Acc;
+         Acc := new Unit_Array'(Old.all & U);
+         Free (Old);
       end Add;
 
       procedure One (C : Code_Unit) is
@@ -270,6 +273,11 @@ is
          Len := Len + 1;
          Buf (Len) := C;
       end One;
+
+      --  S's units From .. To - 1, from 0 (a getter of Groups_V may have
+      --  moved them since the last time).
+      function Part (From, To : Natural) return Unit_Array is
+        (H.Units (H.Strings (S).First + From .. H.Strings (S).First + To - 1));
 
       function Cap_Units (N : Positive) return Unit_Array is
          V : constant Value := Element (H.all, Caps, N - 1);
@@ -289,10 +297,10 @@ is
                   Add (M);
                   K := K + 2;
                elsif C = 96 then
-                  Add (Src (Src'First .. Src'First + Position - 1));
+                  Add (Part (0, Position));
                   K := K + 2;
                elsif C = 39 then
-                  Add (Src (Src'First + Tail_At .. Src'Last));
+                  Add (Part (Tail_At, SL));
                   K := K + 2;
                elsif C in 48 .. 57 then
                   declare
@@ -348,7 +356,9 @@ is
          end if;
       end loop;
       Flush;
-      return Acc.all;
+      return R : constant Unit_Array := Acc.all do
+         Free (Acc);
+      end return;
    end Substitution;
 
    --  A RegExp made from Arg (1) the way match, matchAll and search do.

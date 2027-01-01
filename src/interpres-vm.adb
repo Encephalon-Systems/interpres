@@ -1,4 +1,6 @@
 with Ada.Unchecked_Conversion;
+with Ada.Unchecked_Deallocation;
+with Ada.Calendar;
 with Ada.Text_IO;
 with Ada.Environment_Variables;
 with Ada.Streams.Stream_IO;
@@ -106,6 +108,8 @@ package body Interpres.VM is
    Gen_Count    : Natural := 0;
    Gen_Free     : Gen_List;
    Gen_Free_Top : Natural := 0;
+   Gen_Limit    : Natural := Max_Gens;     --  a collection is due past it
+   Gen_Marks    : array (1 .. Max_Gens) of Boolean := [others => False];
    Suspended    : Boolean := False;   --  the frame just left was suspended, not returned from
 
    --  The job queue.
@@ -163,7 +167,11 @@ package body Interpres.VM is
    type Regex_Table is array (1 .. Max_Regexes) of Interpres.Regex.Pattern_Access;
    type Regex_Table_Access is access Regex_Table;
    Regexes     : constant Regex_Table_Access := new Regex_Table'(others => null);
-   Regex_Count : Natural := 0;
+   Regex_Count : Natural := 0;     --  the highest ever in use
+   Regex_Next  : Natural := 0;     --  no free one up to here
+   Regex_Used  : Natural := 0;     --  in use, or made since the last collection
+   Regex_Limit : Natural := 1000;  --  a collection is due past it
+   Regex_Marks : array (1 .. Max_Regexes) of Boolean := [others => False];
    type Regex_Key is record
       Src, Flags : String_Id := 0;
       Index      : Natural := 0;
@@ -214,7 +222,15 @@ package body Interpres.VM is
    type Big_Table is array (0 .. Big_Chunk - 1) of Big_Access;
    type Big_Table_Access is access Big_Table;
    Bigs      : array (0 .. Max_Bigs / Big_Chunk) of Big_Table_Access := [others => null];
-   Big_Count : Natural := 0;
+   Big_Count : Natural := 0;       --  the highest ever in use
+   Big_Next  : Natural := 0;       --  no free one up to here
+   Big_Used  : Natural := 0;       --  in use, or made since the last collection
+   Big_Limit : Natural := 2**18;   --  a collection is due past it, or past these bytes
+   Big_Bytes : Long_Long_Integer := 0;
+   Big_Bytes_Limit : Long_Long_Integer := 2**26;
+   type Big_Mark_Array is array (1 .. Max_Bigs) of Unsigned_8;
+   pragma Suppress_Initialization (Big_Mark_Array);
+   Big_Marks : Big_Mark_Array;
    --  The small ones, made once: -1 .. 16.
    Small_Bigs : array (-1 .. 16) of Natural := [others => 0];
 
@@ -223,17 +239,37 @@ package body Interpres.VM is
 
    procedure Out_Of_Memory;
 
-   --  The next number, for B.
-   procedure Add_Big (B : Interpres.Bignum.Big) is
+   function Big_At (N : Natural) return Big_Access is (Bigs (N / Big_Chunk) (N mod Big_Chunk));
+   function Big_Size (B : Interpres.Bignum.Big) return Long_Long_Integer is (4 * Long_Long_Integer (B.Len) + 32);
+
+   --  The next free number, for B (0: none).
+   procedure Add_Big (B : Interpres.Bignum.Big; N : out Natural) is
    begin
-      Big_Count := Big_Count + 1;
-      if Bigs (Big_Count / Big_Chunk) = null then
-         Bigs (Big_Count / Big_Chunk) := new Big_Table'(others => null);
+      N := Big_Next + 1;
+      while N <= Big_Count and then Big_At (N) /= null loop
+         N := N + 1;
+      end loop;
+      if N > Max_Bigs then
+         N := 0;
+         return;
       end if;
-      Bigs (Big_Count / Big_Chunk) (Big_Count mod Big_Chunk) := new Interpres.Bignum.Big'(B);
+      Big_Next := N;
+      if N > Big_Count then
+         Big_Count := N;
+         if Bigs (N / Big_Chunk) = null then
+            Bigs (N / Big_Chunk) := new Big_Table'(others => null);
+         end if;
+      end if;
+      Bigs (N / Big_Chunk) (N mod Big_Chunk) := new Interpres.Bignum.Big'(B);
+      Big_Used := Big_Used + 1;
+      Big_Bytes := Big_Bytes + Big_Size (B);
+      if Big_Used > Big_Limit or else Big_Bytes > Big_Bytes_Limit then
+         H.Due := True;
+      end if;
    end Add_Big;
 
    function New_Big (B : Interpres.Bignum.Big) return Value is
+      N : Natural;
    begin
       if B.Len <= 1 and then not (B.Neg and then B.Len = 1 and then B.M (1) /= 1)
         and then (B.Len = 0 or else B.M (1) <= 16)
@@ -241,21 +277,21 @@ package body Interpres.VM is
          declare
             I : constant Integer := (if B.Len = 0 then 0 elsif B.Neg then -1 else Integer (B.M (1)));
          begin
-            if Small_Bigs (I) = 0 and then Big_Count < Max_Bigs then
-               Add_Big (B);
-               Small_Bigs (I) := Big_Count;
+            if Small_Bigs (I) = 0 then
+               Add_Big (B, N);
+               Small_Bigs (I) := N;
             end if;
             if Small_Bigs (I) /= 0 then
                return (BigInt_Value, Unsigned_64 (Small_Bigs (I)));
             end if;
          end;
       end if;
-      if Big_Count = Max_Bigs then
+      Add_Big (B, N);
+      if N = 0 then
          Out_Of_Memory;
          return (BigInt_Value, 1);
       end if;
-      Add_Big (B);
-      return (BigInt_Value, Unsigned_64 (Big_Count));
+      return (BigInt_Value, Unsigned_64 (N));
    end New_Big;
 
    ------------------------------------------------------------------------
@@ -2629,6 +2665,9 @@ package body Interpres.VM is
          Gen_Free_Top := Gen_Free_Top - 1;
       elsif Gen_Count < Max_Gens then
          Gen_Count := Gen_Count + 1;
+         if Gen_Count > Gen_Limit then
+            H.Due := True;
+         end if;
          G := Gen_Count;
          Gens (G) := (others => <>);
       else
@@ -2910,12 +2949,14 @@ package body Interpres.VM is
             Resolve_Promise (P, V);
          when Yielded =>
             declare
-               Q : constant Object_Id := To_Promise (V);
+               --  These first: they hold G while To_Promise runs a getter.
                F : constant Object_Id := Helper (N_Async_Ful, 0);
                R : constant Object_Id := Helper (N_Async_Rej, 0);
+               Q : Object_Id;
             begin
                H.Objects (F).This_Value := Int_Value (Long_Long_Integer (G));
                H.Objects (R).This_Value := Int_Value (Long_Long_Integer (G));
+               Q := To_Promise (V);
                Perform_Then (Q, Obj (F), Obj (R), Undefined_Value);
             end;
       end case;
@@ -4699,6 +4740,81 @@ package body Interpres.VM is
    end Jit;
    package body Jit is separate;
 
+   ------------------------------------------------------------------------
+   --  The garbage collector (see interpres-vm-collect.adb)
+   ------------------------------------------------------------------------
+
+   Metas        : array (1 .. Max_Modules) of Object_Id := [others => 0];   --  each module's import.meta
+   Native_Stack : System.Address := System.Null_Address;   --  where the machine's stack was when a run began
+   Native_Top   : System.Address := System.Null_Address;   --  ... and where it was when this collection did
+   Base_Objects : Natural := 0;        --  the engine's own, never freed
+   Base_Strings : Natural := 0;
+   GC_Tag       : Unsigned_8 := 1;     --  the marks of what the last collection kept
+   GC_Count     : Natural := 0;
+   --  INTERPRES_GC: off, log (a line for each collection), or a number N
+   --  to collect at every Nth chance (for tests, with a check that nothing
+   --  freed is still in use).
+   GC_On        : Boolean := True;
+   GC_Log       : Boolean := False;
+   GC_Check     : Boolean := False;
+   GC_Every     : Natural := 0;
+   GC_Wait      : Natural := 0;
+
+   procedure Collect;
+   procedure Collect is separate;
+
+   --  The registers a caller may have values in are saved in the frame this
+   --  is called from.
+   procedure Save_Registers with Import, Convention => Intrinsic, External_Name => "__builtin_unwind_init";
+
+   --  H.Due, between two instructions. The machine's stack is looked through
+   --  from here, not from Collect's larger frame, which has what earlier
+   --  calls left in it.
+   procedure Safe_Point with No_Inline;
+   procedure Safe_Point is
+      Here : aliased Unsigned_64;
+   begin
+      Save_Registers;
+      Native_Top := Here'Address;
+      if not GC_On then
+         H.Due := False;
+      elsif GC_Every = 0 then
+         H.Due := False;
+         Collect;
+      else
+         GC_Wait := GC_Wait + 1;
+         if GC_Wait >= GC_Every then
+            GC_Wait := 0;
+            Collect;
+         end if;
+      end if;
+   end Safe_Point;
+
+   --  Before the first collection.
+   procedure Start_Collector is
+      package Env renames Ada.Environment_Variables;
+      Mode : constant String := (if Env.Exists ("INTERPRES_GC") then Env.Value ("INTERPRES_GC") else "");
+   begin
+      Base_Objects := H.Obj_Count;
+      Base_Strings := H.Str_Count;
+      Gen_Limit := 1000;
+      H.Obj_Limit := 2**19;
+      H.Str_Limit := 2**20;
+      H.Shape_Limit := 2**16;
+      H.Unit_Limit := 2**23;
+      H.Slot_Limit := 2**21;
+      if Mode = "off" then
+         GC_On := False;
+         H.Slot_Limit := Max_Slots - Slot_Margin;
+      elsif Mode = "log" then
+         GC_Log := True;
+      elsif Mode'Length in 1 .. 9 and then (for all C of Mode => C in '0' .. '9') then
+         GC_Every := Natural'Value (Mode);
+         GC_Check := True;
+         H.Due := True;
+      end if;
+   end Start_Collector;
+
    --  The loop is made twice, so that without the JIT it has none of the
    --  JIT's tests.
    generic
@@ -5293,7 +5409,7 @@ package body Interpres.VM is
                   begin
                      Slow := True;
                      if F.Kind = Object_Value and then H.Objects (Oid (F)).Class = Script_Function
-                       and then not H.Objects (Oid (F)).Is_Class
+                       and then not H.Objects (Oid (F)).Is_Class and then not H.Due
                      then
                         declare
                            X    : Object renames H.Objects (Oid (F));
@@ -5371,6 +5487,9 @@ package body Interpres.VM is
                PC := L_PC;
                Sp := L_Sp;
                Base := L_Base;
+               if H.Due then
+                  Safe_Point;
+               end if;
                Step (I, Entry_Fr, Leave);
                exit when Leave;
                if Pending then
@@ -5742,13 +5861,21 @@ package body Interpres.VM is
                                      & "/" & To_UTF8 (H.all, FS) & ": " & Msg (1 .. L)));
             return;
          end if;
-         if Regex_Count = Max_Regexes then
+         Idx := Regex_Next + 1;
+         while Idx <= Regex_Count and then Regexes (Idx) /= null loop
+            Idx := Idx + 1;
+         end loop;
+         if Idx > Max_Regexes then
             Throw_Range ("Too many regular expressions");
             return;
          end if;
-         Regex_Count := Regex_Count + 1;
-         Regexes (Regex_Count) := P;
-         Idx := Regex_Count;
+         Regex_Next := Idx;
+         Regex_Count := Natural'Max (Regex_Count, Idx);
+         Regexes (Idx) := P;
+         Regex_Used := Regex_Used + 1;
+         if Regex_Used > Regex_Limit then
+            H.Due := True;
+         end if;
          if Is_Atom_Pair then
             Regex_Cache (Slot) := (Src, FS, Idx);
          end if;
@@ -5814,8 +5941,12 @@ package body Interpres.VM is
       Current_Module := 0;
       Small_Strings := [others => 0];
       Unit_Strings := [others => 0];
+      Metas := [others => 0];
+      H.Permanent := True;
       Install_Globals;
+      H.Permanent := False;
       Jit.Start;
+      Start_Collector;
    end Start_Engine;
 
    --  Parse and compile S (appending to the program); Main is its code.
@@ -5851,7 +5982,10 @@ package body Interpres.VM is
               & Interpres.Parser.Parse_Status'Image (PR.Status));
          return;
       end if;
+      --  The atoms the code names are in its instructions: they stay.
+      H.Permanent := True;
       Interpres.Compiler.Compile (S, T.all, Root, H.all, Pg.all, CS, At_P, Why, WL, Module);
+      H.Permanent := False;
       if CS /= Interpres.Compiler.Ok then
          Status := (if CS = Interpres.Compiler.Unsupported then Unsupported else Syntax_Error);
          Say (Why (1 .. WL) & Where & " (at byte" & Natural'Image (At_P) & ")");
@@ -5953,7 +6087,9 @@ package body Interpres.VM is
 
    procedure Run (S : Text; Status : out Run_Status; Message : out String; Last : out Natural) is
       Main : Natural;
+      Here : aliased Unsigned_64;
    begin
+      Native_Stack := Here'Address;
       Message := [others => ' '];
       Last := 0;
       Start_Engine;
@@ -6207,8 +6343,6 @@ package body Interpres.VM is
    end Import_Dynamic;
 
    --  import.meta for module M: made once, with its url, filename and dirname.
-   Metas : array (1 .. Max_Modules) of Object_Id := [others => 0];
-
    procedure Import_Meta_Of (M : Natural; R : out Value) is
       O : Object_Id;
    begin
@@ -6242,7 +6376,8 @@ package body Interpres.VM is
    procedure Run_Module (Path : String; Lib : String; Status : out Run_Status; Message : out String;
                          Last : out Natural)
    is
-      M : Natural;
+      M    : Natural;
+      Here : aliased Unsigned_64;
 
       procedure Finish is
       begin
@@ -6252,6 +6387,7 @@ package body Interpres.VM is
          Message (Message'First .. Message'First + Last - 1) := Mod_Message (1 .. Last);
       end Finish;
    begin
+      Native_Stack := Here'Address;
       Mod_Message := [others => ' '];
       Mod_Last := 0;
       Mod_Status := Completed;
