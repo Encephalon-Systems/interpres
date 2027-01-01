@@ -2473,8 +2473,12 @@ begin
                when N_Reflect_Get =>
                   Get_From (O, Key, (if Argc >= 3 then Arg (3) else Arg (1)), R);
                when N_Reflect_Set =>
-                  Set (Arg (1), Key, Arg (3), False);
-                  R := True_Value;
+                  declare
+                     Ok : Boolean;
+                  begin
+                     Try_Set (Arg (1), Key, Arg (3), False, Ok);
+                     R := Bool (Ok);
+                  end;
                when N_Reflect_Has =>
                   R := Bool (Has_Property (O, Key));
                when N_Reflect_Own_Keys =>

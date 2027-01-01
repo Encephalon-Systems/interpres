@@ -168,8 +168,9 @@ A function's `name` and `length` have no slot until defined, so deleting one
 sets a flag on the function (`No_Name`, `No_Length`). `for-in` lists its keys
 at the start and skips those gone when their turn comes.
 Until then they are read-only (`VM.Is_Fixed`), for objects that inherit from
-the function too. `tests/delete.js` and `tests/function_names.js` must print
-the same under node and `run_js`.
+the function too. `VM.Make_Special` gives one of these, or `prototype`, its
+slot before it is redefined. `tests/delete.js`, `tests/function_names.js` and
+`tests/assignment.js` must print the same under node and `run_js`.
 
 ## Firmamentum runs on it (2027-01-01)
 
@@ -219,9 +220,7 @@ tables).
 
 ### Known gaps
 
-`Reflect.set` answers true even when
-nothing was set. A function's `prototype` assigned before anything read it is
-enumerable and configurable. A String object's `length` can be assigned. `toFixed` with
+`toFixed` with
 many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
 the engine with STORAGE_ERROR. `**` can differ from V8 in the last
 digit. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not

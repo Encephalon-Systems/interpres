@@ -655,11 +655,35 @@ package body Interpres.VM is
       end if;
    end Function_Special;
 
-   --  Key is O's name or length, still the lazily made one: read-only.
+   --  Give O a slot for Key when that is a function's property not made yet,
+   --  before it is changed: it has attributes to keep.
+   procedure Make_Special (O : Object_Id; Key : Atom) is
+      Slot  : Slot_Index;
+      E     : Shape_Id;
+      V     : Value;
+      Found : Boolean;
+   begin
+      if H.Objects (O).Class in Script_Function | Native_Function | Bound_Function
+        and then (Key = A_Prototype or else Key = A_Name or else Key = A_Length)
+      then
+         Find_Own (H.all, O, Key, Slot, E);
+         if Slot = 0 then
+            Function_Special (O, Key, V, Found);   --  (this makes a prototype's slot)
+            if Found and then Key /= A_Prototype then
+               Add_Own (H.all, O, Key, V, Enumerable => False, Writable => False,
+                        Configurable => not H.Objects (O).Sealed);
+            end if;
+         end if;
+      end if;
+   end Make_Special;
+
+   --  Key is a read-only property O has without a slot: a function's name or
+   --  length, still the lazily made one, or a String object's length.
    function Is_Fixed (O : Object_Id; Key : Atom) return Boolean is
-     (H.Objects (O).Class in Script_Function | Native_Function | Bound_Function
-      and then ((Key = A_Name and then not H.Objects (O).No_Name)
-                or else (Key = A_Length and then not H.Objects (O).No_Length)));
+     ((H.Objects (O).Class = String_Object and then Key = A_Length)
+      or else (H.Objects (O).Class in Script_Function | Native_Function | Bound_Function
+               and then ((Key = A_Name and then not H.Objects (O).No_Name)
+                         or else (Key = A_Length and then not H.Objects (O).No_Length))));
 
    --  The own property Key of O, without the prototype chain.
    procedure Get_Own (O : Object_Id; Key : Atom; This : Value; R : out Value; Found : out Boolean) is
@@ -800,11 +824,13 @@ package body Interpres.VM is
       return Slot /= 0 and then H.Slots (Slot).Kind /= Empty;
    end Has_Own_Named;
 
-   procedure Set (V : Value; Key : Atom; X : Value; Strict : Boolean) is
+   --  Ok is False when it could not be set (and then Strict throws).
+   procedure Try_Set (V : Value; Key : Atom; X : Value; Strict : Boolean; Ok : out Boolean) is
       O    : Object_Id;
       Slot : Slot_Index;
       E    : Shape_Id;
    begin
+      Ok := True;
       if V.Kind /= Object_Value then
          if V.Kind in Undefined | Null_Kind then
             Throw_Type ("Cannot set properties of " & (if V.Kind = Null_Kind then "null" else "undefined")
@@ -818,6 +844,7 @@ package body Interpres.VM is
       begin
          if C in Array_Object | Arguments_Object then
             if Key = A_Length and then H.Objects (O).Frozen then
+               Ok := False;
                if Strict then
                   Throw_Type ("Cannot assign to read only property 'length' of object '[object Array]'");
                end if;
@@ -846,6 +873,7 @@ package body Interpres.VM is
                                    or else (not H.Objects (O).Extensible
                                             and then I >= Long_Long_Integer (H.Objects (O).Length)))
                then
+                  Ok := False;
                   if Strict then
                      Throw_Type ((if H.Objects (O).Frozen
                                   then "Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
@@ -872,6 +900,9 @@ package body Interpres.VM is
             end;
          end if;
       end;
+      if Key = A_Prototype then
+         Make_Special (O, Key);
+      end if;
       Find_Own (H.all, O, Key, Slot, E);
       if Slot /= 0 then
          if H.Shapes (E).Accessor and then H.Slots (Slot).Kind /= Empty then
@@ -882,15 +913,21 @@ package body Interpres.VM is
             begin
                if S /= 0 then
                   Call_Value (Obj (S), V, [1 => X], R);
-               elsif Strict then
-                  Throw_Type ("Cannot set property " & Atom_Text (Key) & " which has only a getter");
+               else
+                  Ok := False;
+                  if Strict then
+                     Throw_Type ("Cannot set property " & Atom_Text (Key) & " which has only a getter");
+                  end if;
                end if;
             end;
          elsif H.Shapes (E).Writable then
             H.Slots (Slot) := X;
-         elsif Strict then
-            Throw_Type ("Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
-                        & Object_Label (O) & "'");
+         else
+            Ok := False;
+            if Strict then
+               Throw_Type ("Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
+                           & Object_Label (O) & "'");
+            end if;
          end if;
          return;
       end if;
@@ -902,6 +939,7 @@ package body Interpres.VM is
          while P /= 0 loop
             Find_Own (H.all, P, Key, Slot, E);
             if Slot = 0 and then Is_Fixed (P, Key) then
+               Ok := False;
                if Strict then
                   Throw_Type ("Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
                      & Object_Label (O) & "'");
@@ -917,12 +955,16 @@ package body Interpres.VM is
                   begin
                      if S /= 0 then
                         Call_Value (Obj (S), V, [1 => X], R);
-                     elsif Strict then
-                        Throw_Type ("Cannot set property " & Atom_Text (Key) & " which has only a getter");
+                     else
+                        Ok := False;
+                        if Strict then
+                           Throw_Type ("Cannot set property " & Atom_Text (Key) & " which has only a getter");
+                        end if;
                      end if;
                   end;
                   return;
                elsif not H.Shapes (E).Writable then
+                  Ok := False;
                   if Strict then
                      Throw_Type ("Cannot assign to read only property '" & Atom_Text (Key) & "' of object '"
                         & Object_Label (O) & "'");
@@ -935,6 +977,7 @@ package body Interpres.VM is
          end loop;
       end;
       if not H.Objects (O).Extensible then
+         Ok := False;
          if Strict then
             Throw_Type ("Cannot add property " & Atom_Text (Key) & ", object is not extensible");
          end if;
@@ -944,6 +987,12 @@ package body Interpres.VM is
       if H.Full then
          Out_Of_Memory;
       end if;
+   end Try_Set;
+
+   procedure Set (V : Value; Key : Atom; X : Value; Strict : Boolean) is
+      Ok : Boolean;
+   begin
+      Try_Set (V, Key, X, Strict, Ok);
    end Set;
 
    function To_Boolean (V : Value) return Boolean is
@@ -5302,6 +5351,7 @@ package body Interpres.VM is
          Ok := False;
          return;
       end if;
+      Make_Special (O, Key);
       Find_Own (H.all, O, Key, Slot, E);
       if H.Objects (O).Class in Array_Object | Arguments_Object and then Key = A_Length then
          if H.Objects (O).Frozen then
