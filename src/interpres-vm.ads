@@ -10,7 +10,8 @@ with Interpres.Lexer; use Interpres.Lexer;
 package Interpres.VM with SPARK_Mode => Off is
 
    type Run_Status is
-     (Completed, Uncaught, Syntax_Error, Unsupported, Out_Of_Memory, Too_Deep);
+     (Completed, Uncaught, Syntax_Error, Unsupported, Out_Of_Memory, Too_Deep,
+      Internal_Error);   --  a check in the engine failed: stopped there, a bug to report
 
    --  Parse, compile and run the script S; console.log writes to standard
    --  output. Message says what stopped it, when it did not complete.

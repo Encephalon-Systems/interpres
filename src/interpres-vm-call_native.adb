@@ -177,6 +177,11 @@ is
       return 0.0;
    end This_Number;
 
+   --  LengthOfArrayLike, but for no more than Longest: what it really is
+   --  then is in Full_Length.
+   Longest     : constant := 100_000_000;
+   Full_Length : Long_Float := 0.0;
+
    function Length_Of (O : Object_Id) return Natural is
       V : Value;
    begin
@@ -191,7 +196,11 @@ is
             To_Number (T, V);
          end;
       end if;
-      return Natural (Long_Long_Integer'Max (0, Long_Long_Integer'Min (To_Integer (LF (V)), 100_000_000)));
+      if Pending then
+         return 0;
+      end if;
+      Full_Length := LF (V);
+      return Natural (Long_Long_Integer'Max (0, Long_Long_Integer'Min (To_Integer (LF (V)), Longest)));
    end Length_Of;
 
    function Key_Of (K : Natural) return Atom is
@@ -1451,78 +1460,103 @@ is
 
    Digit_Chars : constant String := "0123456789abcdefghijklmnopqrstuvwxyz";
 
+   --  As V8 does it: as few digits after the point as tell X from the
+   --  doubles beside it, and zeros for the ones before it past its precision.
    function Radix_String (X : Long_Float; Radix : Positive) return Unit_Array is
-      Neg  : constant Boolean := X < 0.0;
-      A    : constant Long_Float := abs X;
-      Int  : Long_Float := Long_Float'Floor (A);
-      Frac : Long_Float := A - Int;
-      Buf  : String (1 .. 1200);
-      N    : Natural := Buf'Last + 1;
-      Out_S : String (1 .. 1300);
-      M    : Natural := 0;
+      R     : constant Long_Float := Long_Float (Radix);
+      A     : constant Long_Float := abs X;
+      Int   : Long_Float := Long_Float'Floor (A);
+      Frac  : Long_Float := A - Int;
+      Half  : Long_Float := (if Frac > 0.0 then Long_Float'Max (To_LF (1), 0.5 * (Long_Float'Succ (A) - A))
+                             else 1.0);
+      Point : constant := 1_100;           --  digits before it go down from here, those after it up
+      Buf   : String (1 .. 2_300);
+      First : Natural := Point;
+      Last  : Natural := Point;
+      D     : Natural;
+      M     : Long_Float;
    begin
-      if Int = 0.0 then
-         N := N - 1;
-         Buf (N) := '0';
-      end if;
-      while Int > 0.0 and then N > 1 loop
-         declare
-            D : constant Long_Float := Int - Long_Float'Floor (Int / Long_Float (Radix)) * Long_Float (Radix);
-         begin
-            N := N - 1;
-            Buf (N) := Digit_Chars (Natural (D) + 1);
-            Int := Long_Float'Floor (Int / Long_Float (Radix));
-         end;
-      end loop;
-      if Neg then
-         M := 1;
-         Out_S (1) := '-';
-      end if;
-      Out_S (M + 1 .. M + Buf'Last - N + 1) := Buf (N .. Buf'Last);
-      M := M + Buf'Last - N + 1;
-      if Frac > 0.0 then
-         M := M + 1;
-         Out_S (M) := '.';
-         --  Digits until the fraction is exhausted, at most 52.
-         for K in 1 .. 52 loop
-            exit when Frac = 0.0;
-            Frac := Frac * Long_Float (Radix);
-            declare
-               D : constant Natural := Natural (Long_Float'Floor (Frac));
-            begin
-               M := M + 1;
-               Out_S (M) := Digit_Chars (D + 1);
-               Frac := Frac - Long_Float (D);
-            end;
+      Buf (Point) := '.';
+      if Frac >= Half then
+         loop
+            Frac := Frac * R;
+            Half := Half * R;
+            D := Natural (Long_Float'Floor (Frac));
+            Last := Last + 1;
+            Buf (Last) := Digit_Chars (D + 1);
+            Frac := Frac - Long_Float (D);
+            if (Frac > 0.5 or else (Frac = 0.5 and then D mod 2 = 1)) and then Frac + Half > 1.0 then
+               --  Up: a last digit that is the highest goes, and the one before it up.
+               while Last > Point and then Buf (Last) = Digit_Chars (Radix) loop
+                  Last := Last - 1;
+               end loop;
+               if Last = Point then
+                  Int := Int + 1.0;
+               else
+                  Buf (Last) := (if Buf (Last) = '9' then 'a' else Character'Succ (Buf (Last)));
+               end if;
+               exit;
+            end if;
+            exit when Frac < Half;
          end loop;
       end if;
-      return Unit_String (Out_S (1 .. M));
+      while Int >= 2.0 ** 53 * R loop
+         Int := Int / R;
+         First := First - 1;
+         Buf (First) := '0';
+      end loop;
+      loop
+         M := Long_Float'Remainder (Int, R);
+         if M < 0.0 then
+            M := M + R;
+         end if;
+         First := First - 1;
+         Buf (First) := Digit_Chars (Natural (Long_Float'Floor (M)) + 1);
+         Int := (Int - M) / R;
+         exit when Int <= 0.0;
+      end loop;
+      return Unit_String ((if X < 0.0 then "-" else "") & Buf (First .. (if Last = Point then Point - 1 else Last)));
    end Radix_String;
 
    function Fixed (X : Long_Float; Digits_N : Natural) return Unit_Array is
+      package Big renames Interpres.Bignum;
+      Neg   : constant Boolean := X < 0.0;
+
+      --  |X| times 10 ** Digits_N, to the nearest integer (up from halfway).
+      function Scaled return String is
+         use type Big.Big;
+         A    : constant Long_Float := abs X;
+         Near : constant Long_Float := (if Digits_N <= 20 then A * 10.0 ** Digits_N else 1.0E30);
+         Frac : constant Long_Float := Near - Long_Float'Floor (Near);
+         E    : constant Integer := (if A = 0.0 then 0 else Long_Float'Exponent (A) - 53);
+      begin
+         if Near < 1.0E12 and then abs (Frac - 0.5) > 0.01 then
+            return Big.Image (Big.From_Double (Long_Float'Floor (Near + 0.5)));
+         elsif A > 0.0 then
+            --  A = M * 2 ** E exactly, M an integer.
+            declare
+               N    : constant Big.Big := Big.From_Double (Long_Float'Scaling (A, -E))
+                 * Big.Power (Big.Make (10), Digits_N);
+               Half : constant Big.Big := Big.Shift (Big.Make (1), Long_Long_Integer (Integer'Max (-E - 1, 0)));
+            begin
+               return Big.Image (if E >= 0 then Big.Shift (N, Long_Long_Integer (E))
+                                 else Big.Shift (N + Half, Long_Long_Integer (E)));
+            end;
+         end if;
+         return "0";
+      end Scaled;
    begin
       if abs X >= 1.0E21 or else X /= X then
          return Unit_String (Number_Text (To_Bits (X)));
       end if;
       declare
-         Scale : constant Long_Float := 10.0 ** Digits_N;
-         Neg   : constant Boolean := X < 0.0;
-         N     : constant Long_Float := Long_Float'Floor (abs X * Scale + 0.5);
-         Img   : constant String := Radix_String (N, 10)'Length'Image;
-         pragma Unreferenced (Img);
-         D     : constant Unit_Array := Radix_String (N, 10);
+         D      : constant String := Scaled;
+         Sign   : constant String := (if Neg then "-" else "");
+         Padded : constant String := [1 .. Digits_N + 1 - D'Length => '0'] & D;
+         Cut    : constant Natural := Padded'Last - Digits_N;
       begin
-         if Digits_N = 0 then
-            return (if Neg and then N /= 0.0 then Unit_String ("-") else Nothing) & D;
-         end if;
-         declare
-            Padded : constant Unit_Array :=
-              (if D'Length <= Digits_N then [1 .. Digits_N + 1 - D'Length => 48] & D else D);
-         begin
-            return (if Neg and then N /= 0.0 then Unit_String ("-") else Nothing)
-              & Padded (Padded'First .. Padded'Last - Digits_N) & Unit_String (".")
-              & Padded (Padded'Last - Digits_N + 1 .. Padded'Last);
-         end;
+         return Unit_String (Sign & Padded (Padded'First .. Cut)
+                             & (if Digits_N = 0 then "" else "." & Padded (Cut + 1 .. Padded'Last)));
       end;
    end Fixed;
 
@@ -2017,7 +2051,14 @@ is
          return;
       end if;
       if Kind in N_Array_Map | N_Array_Filter then
+         if Kind = N_Array_Map and then L = Longest and then Full_Length > 2.0 ** 32 - 1.0 then
+            Throw_Range ("Invalid array length");
+            return;
+         end if;
          New_Array ((if Kind = N_Array_Map then L else 0), Out_A);
+         if Fatal then
+            return;
+         end if;
          if Kind = N_Array_Map then
             for K in 0 .. L - 1 loop
                H.Slots (H.Objects (Out_A).Elements + K) := Empty_Value;
@@ -2080,7 +2121,12 @@ is
 
    procedure Flatten (Target : Object_Id; Src : Object_Id; Depth : Long_Long_Integer) is
    begin
+      if Stack_Spent then
+         Too_Deep;
+         return;
+      end if;
       for K in 0 .. Length_Of (Src) - 1 loop
+         exit when Pending;
          if Has_Index (Src, K) then
             declare
                E : constant Value := Get_Index (Src, K);
@@ -2121,8 +2167,6 @@ is
       return Long_Float'Floor (Long_Float (Now - Time_Of (1970, 1, 1, 0.0)) * 1000.0);
    end Time_Ms;
 
-   Epoch : constant Ada.Real_Time.Time := Ada.Real_Time.Time_First;
-   pragma Unreferenced (Epoch);
 begin
    R := Undefined_Value;
    if Id in N_Str_Replace | N_Str_Replace_All | N_Str_Split
@@ -2772,7 +2816,7 @@ begin
                   Throw_Range ("Invalid array length");
                   return;
                end if;
-               if Natural (L) > 10_000_000 then
+               if L > 10_000_000 then
                   Out_Of_Memory;
                   return;
                end if;
@@ -2807,7 +2851,7 @@ begin
             New_Array (0, A);
             if Arg (1).Kind = String_Value or else Is_Iterable (Arg (1)) then
                Make_Iterator (Arg (1), It);
-               loop
+               while not Pending loop
                   Iterator_Step (It, V, Done);
                   exit when Done or else Pending;
                   if Is_Callable (F) then
@@ -3547,7 +3591,7 @@ begin
             Ms   : Long_Float := (if Id = N_Set_Immediate then 0.0 else Arg_Number (2));
             Rest : constant Positive := (if Id = N_Set_Immediate then 2 else 3);
          begin
-            if Ms /= Ms or else Ms < 1.0 then
+            if Ms /= Ms or else Ms < 1.0 or else Ms > 2.0 ** 31 - 1.0 then      --  (as Node)
                Ms := (if Id = N_Set_Immediate then 0.0 else 1.0);
             end if;
             for K in 1 .. Timer_Count loop
@@ -4703,7 +4747,7 @@ begin
       when N_Performance_Now =>
          declare
             use Ada.Real_Time;
-            T : constant Duration := To_Duration (Clock - Time_First);
+            T : constant Duration := To_Duration (Clock - Started);
          begin
             R := Num (Long_Float (T) * 1000.0 + Virtual_Now);
          end;

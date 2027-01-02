@@ -789,7 +789,9 @@ package body Interpres.Regex is
          return S;
       end Parse_Alternative;
 
-      function Parse_Disjunction return Natural is
+      Nesting : Natural := 0;       --  groups and lookarounds open here
+
+      function Parse_Disjunction_In return Natural is
          First : constant Natural := Parse_Alternative;
       begin
          if Peek /= 124 or else Failed then
@@ -811,6 +813,18 @@ package body Interpres.Regex is
             end loop;
             return A;
          end;
+      end Parse_Disjunction_In;
+
+      function Parse_Disjunction return Natural is
+      begin
+         if Nesting = 1_000 then
+            Fail ("Regular expression too large");
+            return 1;
+         end if;
+         Nesting := Nesting + 1;
+         return N : constant Natural := Parse_Disjunction_In do
+            Nesting := Nesting - 1;
+         end return;
       end Parse_Disjunction;
 
       ----------------------------------------------------------------- code
@@ -862,9 +876,8 @@ package body Interpres.Regex is
             when R_Alt =>
                --  split L1, next; L1: alt; jump end; ...
                declare
-                  K     : Natural := X.Child;
-                  Jumps : array (1 .. 4096) of Natural := [others => 0];
-                  NJ    : Natural := 0;
+                  K    : Natural := X.Child;
+                  Jump : Natural := 0;       --  the last one; each has the one before it, until the end is known
                begin
                   while K /= 0 and then not Failed loop
                      if Nodes (K).Next /= 0 then
@@ -874,13 +887,8 @@ package body Interpres.Regex is
                         begin
                            Code (S).A := C_Len + 1;
                            Gen (K);
-                           Emit (I_Jump);
-                           if NJ < Jumps'Last then
-                              NJ := NJ + 1;
-                              Jumps (NJ) := C_Len;
-                           else
-                              Fail ("Regular expression too large");
-                           end if;
+                           Emit (I_Jump, Jump);
+                           Jump := C_Len;
                            Code (S).B := C_Len + 1;
                         end;
                      else
@@ -888,8 +896,13 @@ package body Interpres.Regex is
                      end if;
                      K := Nodes (K).Next;
                   end loop;
-                  for J in 1 .. NJ loop
-                     Code (Jumps (J)).A := C_Len + 1;
+                  while Jump /= 0 and then not Failed loop
+                     declare
+                        Before : constant Natural := Code (Jump).A;
+                     begin
+                        Code (Jump).A := C_Len + 1;
+                        Jump := Before;
+                     end;
                   end loop;
                end;
             when R_Group =>

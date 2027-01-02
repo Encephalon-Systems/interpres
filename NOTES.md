@@ -310,18 +310,35 @@ which names the table: nothing is collected inside one.
 The heap is fixed tables touched only as used (an empty script: about
 16 MB).
 
-### test262 (2027-01-01)
+### test262 (2027-01-02)
 
-50.5% of the standard tests pass: `tests/test262.md` has the numbers, why the
-rest fail and the crashes; `tests/test262.mjs` runs it through `run_js -t`
+51.7% of the standard tests pass and none crash: `tests/test262.md` has the
+numbers and why the rest fail; `tests/test262.mjs` runs it through `run_js -t`
 (`VM.Run_Test`: the harness as a script of its own, then the test). A
 top-level `let`, `const` or `class` of one script is not seen by the next.
 
+### Scripts that try to break it (2027-01-02)
+
+- **Ada's checks are on** everywhere but in `Execute_Loop` (the dispatch
+  loop), whose indexes come from the compiler, and in the machine code the
+  JIT makes. They cost 0 - 9 %. Do not put `Suppress` anywhere else. A check
+  that fails ends the run as `Internal_Error`: always a bug.
+- **The machine's stack**: `Start_Engine` lets it grow to 64 MB.
+  `Stack_Spent` is asked before each call and turns endless recursion through
+  built-ins into a RangeError. A new recursive procedure that does not go
+  through `Call_Value` must ask it too. What a built-in puts on the stack
+  beyond the rest is "out of memory (stack)"; `-fstack-clash-protection` keeps
+  such a frame from stepping over the guard page.
+- After anything that can fill a table (`New_Array` of a script's length),
+  look at `Fatal` before using what it gave.
+- `Define` is not `Set`: `Put_Own` over an accessor makes a data property.
+- `node tests/hostile.mjs 1000` calls every built-in with what it does not
+  expect, and programs that go too deep or ask for too much. Run it after any
+  change to a built-in, with `INTERPRES_GC=3` and `INTERPRES_JIT=stress` too.
+
 ### Known gaps
 
-`toFixed` with
-many digits on a large number (`(123456789012345680000).toFixed(10)`) stops
-the engine with STORAGE_ERROR. `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
+`JSON.stringify` does not escape a lone surrogate. `\p{...}` is not
 supported.
 
 No species (`map` on an Array subclass gives a plain array); typed

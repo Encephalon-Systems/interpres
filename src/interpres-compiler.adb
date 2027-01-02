@@ -104,12 +104,68 @@ package body Interpres.Compiler with SPARK_Mode => Off is
    function Kind (N : Node_Id) return Node_Kind is (Nd (N).Kind);
 
    --  The text of node N's source bytes.
+   --  A name with its escapes (\uXXXX, \u{X}) put as what they stand for.
+   function Unescaped (T : String) return String is
+      R : String (1 .. T'Length);
+      N : Natural := 0;
+      K : Positive := T'First;
+
+      procedure Add (B : Natural) is
+      begin
+         N := N + 1;
+         R (N) := Character'Val (B);
+      end Add;
+   begin
+      while K <= T'Last loop
+         if T (K) = '\' and then K + 2 <= T'Last then
+            declare
+               C     : Natural := 0;
+               Brace : constant Boolean := T (K + 2) = '{';
+               Last  : Natural := K + (if Brace then 2 else 1);
+            begin
+               while Last < T'Last and then (Brace or else Last < K + 5)
+                 and then T (Last + 1) in '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' and then C <= 16#10FFFF#
+               loop
+                  Last := Last + 1;
+                  C := C * 16 + (case T (Last) is
+                                    when '0' .. '9' => Character'Pos (T (Last)) - 48,
+                                    when 'a' .. 'f' => Character'Pos (T (Last)) - 87,
+                                    when others => Character'Pos (T (Last)) - 55);
+               end loop;
+               if C < 16#80# then
+                  Add (C);
+               elsif C < 16#800# then
+                  Add (16#C0# + C / 64);
+                  Add (16#80# + C mod 64);
+               elsif C < 16#1_0000# then
+                  Add (16#E0# + C / 4096);
+                  Add (16#80# + C / 64 mod 64);
+                  Add (16#80# + C mod 64);
+               elsif C <= 16#10FFFF# then
+                  Add (16#F0# + C / 2**18);
+                  Add (16#80# + C / 4096 mod 64);
+                  Add (16#80# + C / 64 mod 64);
+                  Add (16#80# + C mod 64);
+               end if;
+               K := Last + (if Brace then 2 else 1);
+            end;
+         else
+            Add (Character'Pos (T (K)));
+            K := K + 1;
+         end if;
+      end loop;
+      return R (1 .. N);
+   end Unescaped;
+
    function Source_Text (N : Node_Id) return String is
       R : String (1 .. Natural'Max (0, Nd (N).Last - Nd (N).First + 1));
    begin
       for K in R'Range loop
          R (K) := Character'Val (Src (Nd (N).First + K - 1));
       end loop;
+      if Nd (N).Kind in Identifier | Private_Identifier and then (for some C of R => C = '\') then
+         return Unescaped (R);
+      end if;
       return R;
    end Source_Text;
 
@@ -120,14 +176,20 @@ package body Interpres.Compiler with SPARK_Mode => Off is
 
    --  A private name's spelling: # and the identifier after it.
    function Private_Text (N : Node_Id) return String is
-      F : constant Positive := Nd (N).First;
-      L : Natural := F;
+      F    : constant Positive := Nd (N).First;
+      L    : Natural := F;
+      Open : Boolean := False;       --  inside \u{ }
    begin
       while L < Src'Last
         and then (Src (L + 1) in Character'Pos ('a') .. Character'Pos ('z') | Character'Pos ('A') .. Character'Pos ('Z')
                     | Character'Pos ('0') .. Character'Pos ('9') | Character'Pos ('_') | Character'Pos ('$')
-                  or else Src (L + 1) >= 128)
+                  or else Src (L + 1) >= 128
+                  or else Src (L + 1) = Character'Pos ('\')
+                  or else (Src (L + 1) = Character'Pos ('{') and then Src (L) = Character'Pos ('u')
+                           and then L > F and then Src (L - 1) = Character'Pos ('\'))
+                  or else (Src (L + 1) = Character'Pos ('}') and then Open))
       loop
+         Open := Src (L + 1) /= Character'Pos ('}') and then (Open or else Src (L + 1) = Character'Pos ('{'));
          L := L + 1;
       end loop;
       declare
@@ -136,7 +198,7 @@ package body Interpres.Compiler with SPARK_Mode => Off is
          for K in R'Range loop
             R (K) := Character'Val (Src (F + K - 1));
          end loop;
-         return R;
+         return Unescaped (R);
       end;
    end Private_Text;
 

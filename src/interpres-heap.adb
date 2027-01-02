@@ -1061,6 +1061,10 @@ package body Interpres.Heap with SPARK_Mode is
       Find_Own (H, O, Key, Slot, E);
       if Slot /= 0 then
          H.Slots (Slot) := V;
+         if H.Shapes (E).Accessor then
+            --  V is not an accessor's pair: a data property from now on.
+            Set_Attributes (H, O, Key, Enumerable, Writable, Configurable, False);
+         end if;
       else
          Add_Own (H, O, Key, V, Enumerable, Writable, Configurable);
       end if;

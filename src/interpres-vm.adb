@@ -1,6 +1,8 @@
 with Ada.Unchecked_Conversion;
 with Ada.Unchecked_Deallocation;
 with Ada.Calendar;
+with Ada.Exceptions;
+with Ada.Real_Time;
 with Ada.Text_IO;
 with Ada.Environment_Variables;
 with Ada.Streams.Stream_IO;
@@ -19,8 +21,6 @@ with Interpres.Regex;
 with Interpres.Bignum;
 
 package body Interpres.VM is
-   pragma Suppress (All_Checks);
-
    ------------------------------------------------------------------------
    --  State
    ------------------------------------------------------------------------
@@ -904,7 +904,7 @@ package body Interpres.VM is
                      Throw_Range ("Invalid array length");
                      return;
                   end if;
-                  if Natural (L) > Max_Slots then
+                  if L > Max_Slots then
                      Out_Of_Memory;
                      return;
                   end if;
@@ -2289,6 +2289,19 @@ package body Interpres.VM is
       Throw_Range ("Maximum call stack size exceeded");
    end Too_Deep;
 
+   --  How far down the machine's stack calls may nest (Set_Stack_Floor).
+   --  Past it is left for what the last call needs itself.
+   Stack_Floor : System.Storage_Elements.Integer_Address := 0;
+
+   function Frame_Address (Level : Interfaces.Unsigned_32) return System.Address
+   with Import, Convention => Intrinsic, External_Name => "__builtin_frame_address";
+
+   --  Whether calls have used up the machine's stack: script that calls
+   --  itself through built-ins (a toString that reads itself as text).
+   function Stack_Spent return Boolean is
+     (System.Storage_Elements."<" (System.Storage_Elements.To_Integer (Frame_Address (0)), Stack_Floor))
+   with Inline_Always;
+
    --  The call whose callee is at F_At, this at F_At + 1 and Argc
    --  arguments after: a script function gets a new frame (Entered) and
    --  runs from the dispatch loop; a native runs now, its result at F_At.
@@ -2327,6 +2340,10 @@ package body Interpres.VM is
       if not Is_Callable (F) then
          Throw_Type ((if F.Kind = Object_Value then "object" else Atom_Text (Type_Name (F))) & " is not a function");
          Sp := F_At;
+         return;
+      elsif Stack_Spent then
+         Sp := F_At;
+         Too_Deep;
          return;
       end if;
       declare
@@ -2597,7 +2614,7 @@ package body Interpres.VM is
       if Pending then
          return;
       end if;
-      if At_F + Args'Length + 64 > Max_Stack then
+      if At_F + Args'Length + 64 > Max_Stack or else Stack_Spent then
          Too_Deep;
          return;
       end if;
@@ -3089,7 +3106,7 @@ package body Interpres.VM is
       if Pending then
          return;
       end if;
-      if At_F + Args'Length + 64 > Max_Stack then
+      if At_F + Args'Length + 64 > Max_Stack or else Stack_Spent then
          Too_Deep;
          return;
       end if;
@@ -3231,7 +3248,7 @@ package body Interpres.VM is
                C := '/';
             end if;
          end loop;
-         return Normal (Lib_Dir.all & "/" & Name & ".js");
+         return Normal ((if Lib_Dir = null then "" else Lib_Dir.all) & "/" & Name & ".js");
       end;
    end Resolve_Path;
 
@@ -3824,10 +3841,13 @@ package body Interpres.VM is
                   Pair := Oid (H.Slots (Slot));
                else
                   New_Object (H.all, Accessor_Pair, 0, Pair);
-                  if Slot /= 0 then
-                     H.Slots (Slot) := Empty_Value;   --  a data property before it: gone
+                  if Slot /= 0 then                   --  in a data property's place
+                     H.Slots (Slot) := Obj (Pair);
+                     Set_Attributes (H.all, O, Key, Enumerable => I.B /= 1, Writable => False, Configurable => True,
+                                     Accessor => True);
+                  else
+                     Add_Own (H.all, O, Key, Obj (Pair), Accessor => True, Enumerable => I.B /= 1);
                   end if;
-                  Add_Own (H.all, O, Key, Obj (Pair), Accessor => True, Enumerable => I.B /= 1);
                end if;
                if I.Code = Define_Getter then
                   H.Objects (Pair).Target := Oid (F);
@@ -4744,6 +4764,7 @@ package body Interpres.VM is
    --  The garbage collector (see interpres-vm-collect.adb)
    ------------------------------------------------------------------------
 
+   Started      : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;     --  performance.now () is since then
    Metas        : array (1 .. Max_Modules) of Object_Id := [others => 0];   --  each module's import.meta
    Native_Stack : System.Address := System.Null_Address;   --  where the machine's stack was when a run began
    Native_Top   : System.Address := System.Null_Address;   --  ... and where it was when this collection did
@@ -4822,6 +4843,9 @@ package body Interpres.VM is
    procedure Execute_Loop (Entry_Fr : Natural; Floor0 : Integer);
 
    procedure Execute_Loop (Entry_Fr : Natural; Floor0 : Integer) is
+      --  The one place without Ada's checks: what it indexes with comes from
+      --  the compiler (registers, constants, caches) or is tested here.
+      pragma Suppress (All_Checks);
       --  Copied for the loop: they do not change while it runs.
       H      : constant Store_Access := VM.H;
       Caches : constant Cache_Access := VM.Caches;
@@ -5598,7 +5622,8 @@ package body Interpres.VM is
          --  An element. One with every attribute true stays an element; any
          --  other becomes a property of its own, its element a hole.
          declare
-            I      : constant Natural := Natural (Index_Of_String (Key));
+            At_I   : constant Long_Long_Integer := Index_Of_String (Key);
+            I      : constant Natural := Natural (Long_Long_Integer'Min (At_I, Max_Slots));
             Exists : constant Boolean := I < H.Objects (O).Length and then Element (H.all, O, I).Kind /= Empty;
             Acc    : constant Boolean := Has_G or else Has_S;
             New_W  : constant Boolean := (if Acc then False elsif Has_W then To_Boolean (W) else Exists);
@@ -5611,6 +5636,10 @@ package body Interpres.VM is
             end if;
             if not Exists and then not H.Objects (O).Extensible then
                Fail ("Cannot define property " & Atom_Text (Key) & ", object is not extensible");
+               return;
+            end if;
+            if At_I > Long_Long_Integer (H.Objects (O).Length) + 1_000_000 then
+               Out_Of_Memory;            --  (arrays are not sparse)
                return;
             end if;
             if not Acc and then New_W and then New_E and then New_C then
@@ -5907,8 +5936,38 @@ package body Interpres.VM is
    with Import, Convention => C, External_Name => "calloc";
    function To_Store is new Ada.Unchecked_Conversion (System.Address, Store_Access);
 
+   --  The limits of the machine's stack (Linux: RLIMIT_STACK is 3).
+   type Limits is record
+      Soft, Hard : Unsigned_64;
+   end record with Convention => C;
+   function Get_Limits (Resource : Integer; L : access Limits) return Integer
+   with Import, Convention => C, External_Name => "getrlimit";
+   function Set_Limits (Resource : Integer; L : access Limits) return Integer
+   with Import, Convention => C, External_Name => "setrlimit";
+
+   --  Let the stack grow to 64 MB where the system allows it (it grows only
+   --  as it is used), and nest calls in the upper three quarters of it.
+   procedure Set_Stack_Floor is
+      Want : constant := 64 * 2**20;
+      L    : aliased Limits := (0, 0);
+      Size : Unsigned_64 := 8 * 2**20;
+   begin
+      if Get_Limits (3, L'Access) = 0 then
+         Size := Unsigned_64'Min (L.Soft, Want);
+         if L.Soft < Want and then L.Soft < L.Hard then
+            L.Soft := Unsigned_64'Min (L.Hard, Want);
+            if Set_Limits (3, L'Access) = 0 then
+               Size := L.Soft;
+            end if;
+         end if;
+      end if;
+      Stack_Floor := System.Storage_Elements.To_Integer
+        (System.Storage_Elements."-" (Native_Stack, System.Storage_Elements.Storage_Offset (Size / 4 * 3)));
+   end Set_Stack_Floor;
+
    procedure Start_Engine is
    begin
+      Set_Stack_Floor;
       if H = null then
          --  Fresh zeroed pages from the system, touched only as they are used.
          H := To_Store (C_Calloc (1, Store'Max_Size_In_Storage_Elements));
@@ -6086,6 +6145,26 @@ package body Interpres.VM is
       end loop;
    end Report_Unhandled;
 
+   --  A check failed in the engine, or the machine's stack ran out: the run
+   --  is over, and the next one starts with new tables.
+   procedure Broken (E : Ada.Exceptions.Exception_Occurrence; Status : out Run_Status; Message : out String;
+                     Last : out Natural)
+   is
+      use type Ada.Exceptions.Exception_Id;
+      Stack_Out : constant Boolean := Ada.Exceptions.Exception_Identity (E) = Storage_Error'Identity;
+      Heap_Out  : constant Boolean := H /= null and then (Fatal or else H.Full);
+      Why       : constant String :=
+        (if Heap_Out then "out of memory" & Full_Table
+         elsif Stack_Out then "out of memory (stack)"
+         else "internal error: " & Ada.Exceptions.Exception_Message (E));
+   begin
+      Status := (if Heap_Out or else Stack_Out then Out_Of_Memory else Internal_Error);
+      Message := [others => ' '];
+      Last := Natural'Min (Why'Length, Message'Length);
+      Message (Message'First .. Message'First + Last - 1) := Why (Why'First .. Why'First + Last - 1);
+      H := null;
+   end Broken;
+
    procedure Run (S : Text; Status : out Run_Status; Message : out String; Last : out Natural) is
       Main : Natural;
       Here : aliased Unsigned_64;
@@ -6104,6 +6183,8 @@ package body Interpres.VM is
       end if;
       Report (Status, Message, Last);
       Report_Unhandled (Status, Message, Last);
+   exception
+      when E : Storage_Error | Constraint_Error | Program_Error => Broken (E, Status, Message, Last);
    end Run;
 
    function Read_File (Path : String) return Text_Access is
@@ -6417,6 +6498,8 @@ package body Interpres.VM is
          Report_Unhandled (Mod_Status, Mod_Message, Mod_Last);
       end if;
       Finish;
+   exception
+      when E : Storage_Error | Constraint_Error | Program_Error => Broken (E, Status, Message, Last);
    end Run_Module;
 
    procedure Run_Test (Prelude : Text; Path : String; Module, Strict : Boolean; Status : out Run_Status;
@@ -6481,6 +6564,8 @@ package body Interpres.VM is
          Report (Status, Message, Last);
          Report_Unhandled (Status, Message, Last);
       end if;
+   exception
+      when E : Storage_Error | Constraint_Error | Program_Error => Broken (E, Status, Message, Last);
    end Run_Test;
 
 end Interpres.VM;

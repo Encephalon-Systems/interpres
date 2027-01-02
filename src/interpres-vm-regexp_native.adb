@@ -420,6 +420,11 @@ is
    O : Object_Id;
 begin
    R := Undefined_Value;
+   if Swapped and then Id /= N_Str_Match_All and then not Is_RegExp (This0) then
+      --  (The standard lets any object with exec and flags be one.)
+      Throw_Type ("RegExp.prototype method called on an incompatible receiver");
+      return;
+   end if;
    case Id is
       when N_RegExp =>
          declare

@@ -569,20 +569,28 @@ package body Interpres.Bignum is
 
    function As_Uint_N (Bits : Natural; A : Big) return Big is
       N : constant Natural := Bits / 32 + 1;
-      R : Mag := Twos (A, Natural'Max (N, A.Len + 1));
    begin
-      for K in 0 .. R'Length * 32 - 1 loop
-         if K >= Bits then
-            R (R'First + K / 32) := R (R'First + K / 32) and not Shift_Left (Unsigned_32'(1), K mod 32);
-         end if;
-      end loop;
-      return Of_Mag (R, False);
+      if not A.Neg and then Bits >= Bit_Length (A) then
+         return A;                     --  (however many bits are asked for)
+      end if;
+      declare
+         R : Mag := Twos (A, Natural'Max (N, A.Len + 1));
+      begin
+         for K in 0 .. R'Length * 32 - 1 loop
+            if K >= Bits then
+               R (R'First + K / 32) := R (R'First + K / 32) and not Shift_Left (Unsigned_32'(1), K mod 32);
+            end if;
+         end loop;
+         return Of_Mag (R, False);
+      end;
    end As_Uint_N;
 
    function As_Int_N (Bits : Natural; A : Big) return Big is
    begin
       if Bits = 0 then
          return Zero;
+      elsif Bits > Bit_Length (A) then
+         return A;
       end if;
       declare
          U : constant Big := As_Uint_N (Bits, A);

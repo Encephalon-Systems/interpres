@@ -21,9 +21,10 @@ an interpreter, with an optional JIT for x86-64 (a prototype, off unless
     child processes, which a JavaScript engine does not provide.
   - A garbage collector frees what a script can no longer reach, so
     long-running scripts stay in bounded memory.
-  - It passes 50.5% of [test262](https://github.com/tc39/test262), the
-    official suite: [the results](tests/test262.md). Scripts you do not
-    trust are not safe to run yet: some can crash it.
+  - It passes 51.7% of [test262](https://github.com/tc39/test262), the
+    official suite, without a crash: [the results](tests/test262.md).
+    It is not a sandbox yet: do not rely on it alone to hold a script
+    you do not trust.
 - **Not yet:** proofs beyond the text layer. The plan and its levels (Silver,
   Gold, Platinum) are in [NOTES.md](NOTES.md).
 

@@ -612,8 +612,8 @@ procedure Collect is
 
    --  The places First .. First + N - 1 are in use (place P has bit P - 1).
    procedure Keep (Bits : in out Bit_Array; First, N : Natural) is
-      A : constant Natural := First - 1;
-      Z : constant Natural := A + N - 1;
+      A : constant Natural := Integer'Max (First, 1) - 1;
+      Z : constant Natural := A + Integer'Max (N, 1) - 1;
       Left  : Unsigned_64;
       Right : Unsigned_64;
    begin
