@@ -1,0 +1,11 @@
+--  The sandbox, by itself: nothing here is Interpres's. Another program uses
+--  it with: with "sandbox/sandbox.gpr";
+project Sandbox is
+   for Source_Dirs use (".");
+   for Object_Dir use "../obj/sandbox";
+   for Create_Missing_Dirs use "True";
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022", "-O2", "-fstack-clash-protection", "-gnatwa", "-gnatwe", "-gnaty3abcefhiklmnprt", "-gnatyM120");
+   end Compiler;
+end Sandbox;

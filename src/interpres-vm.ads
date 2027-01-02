@@ -24,6 +24,12 @@ package Interpres.VM with SPARK_Mode => Off is
                          Last : out Natural)
    with Pre => Message'First = 1 and then Message'Length >= 400;
 
+   --  From now on, in this process: no file is read (import () finds no
+   --  module), the script is not told the folder or the time zone it runs in
+   --  (it is UTC), the environment's INTERPRES_ settings count for nothing
+   --  and the JIT stays off. For a script nobody trusts (tests/run_sandboxed.adb).
+   procedure Isolate;
+
    --  For test262: run the script Prelude (its harness), then, in the same
    --  engine, the file at Path: a module, or a script (Strict: as if it
    --  began with "use strict").

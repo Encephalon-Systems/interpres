@@ -245,28 +245,30 @@ begin
    Def (Date_Proto, "setMilliseconds", N_Date_Set_Milliseconds, 1);
    Def (Date_Proto, "setUTCMilliseconds", N_Date_Set_UTC_Milliseconds, 1);
    Def_Key (Date_Proto, A_To_Primitive, "[Symbol.toPrimitive]", N_Date_To_Primitive, 1);
-   --  For the host's Intl (lib/host): a zone's offset. The host takes it
-   --  and removes it from the global object.
-   Def (Global, "__interpres_zone_offset", N_Zone_Offset, 2);
-   declare
-      --  The local zone's name: where /etc/localtime links to, past "zoneinfo/".
-      Full : constant String := GNAT.OS_Lib.Normalize_Pathname ("/etc/localtime", Resolve_Links => True);
-      Mark : constant String := "/zoneinfo/";
-      Name : Natural := 0;
-   begin
-      for K in Full'First .. Full'Last - Mark'Length + 1 loop
-         if Full (K .. K + Mark'Length - 1) = Mark then
-            Name := K + Mark'Length;
-         end if;
-      end loop;
-      Put (Global, Atom_Of ("__interpres_local_zone"),
-           (if Name = 0 or else Name > Full'Last then New_String ("UTC") else New_String (Full (Name .. Full'Last))),
-           Enumerable => False);
-   end;
+   if not Isolated then
+      --  For the host's Intl (lib/host): a zone's offset. The host takes it
+      --  and removes it from the global object.
+      Def (Global, "__interpres_zone_offset", N_Zone_Offset, 2);
+      declare
+         --  The local zone's name: where /etc/localtime links to, past "zoneinfo/".
+         Full : constant String := GNAT.OS_Lib.Normalize_Pathname ("/etc/localtime", Resolve_Links => True);
+         Mark : constant String := "/zoneinfo/";
+         Name : Natural := 0;
+      begin
+         for K in Full'First .. Full'Last - Mark'Length + 1 loop
+            if Full (K .. K + Mark'Length - 1) = Mark then
+               Name := K + Mark'Length;
+            end if;
+         end loop;
+         Put (Global, Atom_Of ("__interpres_local_zone"),
+              (if Name = 0 or else Name > Full'Last then New_String ("UTC") else New_String (Full (Name .. Full'Last))),
+              Enumerable => False);
+      end;
 
-   --  Read-only file access for the host's node:fs, taken and removed by it.
-   Def (Global, "__interpres_read_file", N_Read_File, 1);
-   Put (Global, Atom_Of ("__interpres_cwd"), New_String (Ada.Directories.Current_Directory), Enumerable => False);
+      --  Read-only file access for the host's node:fs, taken and removed by it.
+      Def (Global, "__interpres_read_file", N_Read_File, 1);
+      Put (Global, Atom_Of ("__interpres_cwd"), New_String (Ada.Directories.Current_Directory), Enumerable => False);
+   end if;
 
    --  RegExp
    A_Last_Index := Atom_Of ("lastIndex");

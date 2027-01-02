@@ -1,4 +1,3 @@
-with Ada.Calendar;
 with Interpres.Zones;
 
 --  Date (21.4): a time value in ms since 1970 (UTC), NaN when invalid.
@@ -26,7 +25,6 @@ is
 
    use Interpres.Zones;
 
-
    function Day_Of (T : Long_Float) return Long_Long_Integer is
      (Long_Long_Integer (Long_Float'Floor (T / MS_Day)));
 
@@ -37,7 +35,6 @@ is
 
    function Offset_Of (T_UTC : Long_Float) return Long_Float;   --  ms to add to UTC
    function Zone_Name (T_UTC : Long_Float) return String;
-
 
    function Offset_Of (T_UTC : Long_Float) return Long_Float is
       Off : Long_Long_Integer;
@@ -400,12 +397,6 @@ is
 
    function Str_Val (S : String) return Value is (New_String (S));
 
-   function Time_Ms return Long_Float is
-      use Ada.Calendar;
-   begin
-      return Long_Float'Floor (Long_Float (Clock - Time_Of (1970, 1, 1, 0.0)) * 1000.0);
-   end Time_Ms;
-
    function Proto_For (Default : Object_Id) return Object_Id is
       P : Value;
    begin
@@ -531,7 +522,7 @@ begin
             when N_Date_Set_Time =>
                Store (Arg_Number (1));
             when N_Date_TZ_Offset =>
-               R := (if Is_NaN (T) then Num (NaN) else Num (-Offset_Of (T) / 60_000.0));
+               R := (if Is_NaN (T) then Num (NaN) else Num (0.0 - Offset_Of (T) / 60_000.0));
             when N_Date_To_ISO | N_Date_To_JSON =>
                if Is_NaN (T) then
                   if Id = N_Date_To_JSON then

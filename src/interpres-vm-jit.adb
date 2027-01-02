@@ -2048,7 +2048,7 @@ package body Jit is
       Failed      : constant Unsigned_64 := Unsigned_64'Last;
    begin
       On := False;
-      if not Ada.Environment_Variables.Exists ("INTERPRES_JIT")
+      if Isolated or else not Ada.Environment_Variables.Exists ("INTERPRES_JIT")
         or else Ada.Environment_Variables.Value ("INTERPRES_JIT") not in "1" | "stress"
         or else Target_Name'Length < 6
         or else Target_Name (Target_Name'First .. Target_Name'First + 5) /= "x86_64"

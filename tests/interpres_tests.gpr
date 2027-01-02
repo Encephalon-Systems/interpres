@@ -1,7 +1,9 @@
 with "../interpres.gpr";
+with "../sandbox/sandbox.gpr";
 project Interpres_Tests is
    for Source_Dirs use (".");
-   for Main use ("test_interpres.adb", "lex_dump.adb", "string_dump.adb", "number_dump.adb", "ast_dump.adb", "double_dump.adb", "run_js.adb");
+   for Main use ("test_interpres.adb", "lex_dump.adb", "string_dump.adb", "number_dump.adb", "ast_dump.adb", "double_dump.adb", "run_js.adb",
+                 "run_sandboxed.adb", "break_out.adb");
    for Object_Dir use "../obj/tests-" & Interpres.Contracts;
    for Exec_Dir use "../bin";
    for Create_Missing_Dirs use "True";

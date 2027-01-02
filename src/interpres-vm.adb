@@ -1,6 +1,5 @@
 with Ada.Unchecked_Conversion;
 with Ada.Unchecked_Deallocation;
-with Ada.Calendar;
 with Ada.Exceptions;
 with Ada.Real_Time;
 with Ada.Text_IO;
@@ -19,8 +18,17 @@ with Interpres.Numbers;
 with Interpres.UTF16; use Interpres.UTF16;
 with Interpres.Regex;
 with Interpres.Bignum;
+with Interpres.Zones;
 
 package body Interpres.VM is
+   Isolated : Boolean := False;
+
+   procedure Isolate is
+   begin
+      Isolated := True;
+      Interpres.Zones.Stay_In_UTC;
+   end Isolate;
+
    ------------------------------------------------------------------------
    --  State
    ------------------------------------------------------------------------
@@ -1162,11 +1170,10 @@ package body Interpres.VM is
             end if;
          end if;
          declare
-            Rest : constant Text := T (I .. T'Last);
-            W    : String (1 .. Rest'Length);
+            W : String (1 .. T'Last - I + 1);
          begin
             for K in W'Range loop
-               W (K) := Character'Val (Rest (Rest'First + K - 1));
+               W (K) := Character'Val (T (I + K - 1));
             end loop;
             if W = "Infinity" then
                return (Number_Value, (if Neg then Interpres.Doubles.Negative_Infinity else Interpres.Doubles.Infinity));
@@ -4765,6 +4772,23 @@ package body Interpres.VM is
    ------------------------------------------------------------------------
 
    Started      : constant Ada.Real_Time.Time := Ada.Real_Time.Clock;     --  performance.now () is since then
+
+   --  The system's clock, asked directly: Ada.Calendar reads the zone file
+   --  first, which a sandbox does not let it do.
+   type Clock_Reading is record
+      Seconds, Nanos : Long_Long_Integer := 0;
+   end record with Convention => C;
+   function Clock_Gettime (Clock : Integer; T : access Clock_Reading) return Integer
+   with Import, Convention => C, External_Name => "clock_gettime";
+
+   --  Whole milliseconds since 1970.
+   function Time_Ms return Long_Float is
+      T : aliased Clock_Reading;
+   begin
+      return (if Clock_Gettime (0, T'Access) /= 0 then 0.0
+              else Long_Float (T.Seconds * 1000 + T.Nanos / 1_000_000));
+   end Time_Ms;
+
    Metas        : array (1 .. Max_Modules) of Object_Id := [others => 0];   --  each module's import.meta
    Native_Stack : System.Address := System.Null_Address;   --  where the machine's stack was when a run began
    Native_Top   : System.Address := System.Null_Address;   --  ... and where it was when this collection did
@@ -4814,7 +4838,8 @@ package body Interpres.VM is
    --  Before the first collection.
    procedure Start_Collector is
       package Env renames Ada.Environment_Variables;
-      Mode : constant String := (if Env.Exists ("INTERPRES_GC") then Env.Value ("INTERPRES_GC") else "");
+      Mode : constant String :=
+        (if not Isolated and then Env.Exists ("INTERPRES_GC") then Env.Value ("INTERPRES_GC") else "");
    begin
       Base_Objects := H.Obj_Count;
       Base_Strings := H.Str_Count;
@@ -6055,7 +6080,7 @@ package body Interpres.VM is
       for K in First_Cache .. Pg.Cache_Count loop
          Caches (K) := (others => <>);
       end loop;
-      if Ada.Environment_Variables.Exists ("INTERPRES_DUMP") then
+      if not Isolated and then Ada.Environment_Variables.Exists ("INTERPRES_DUMP") then
          for K in First_Code .. Pg.Code_Count loop
             Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, Natural'Image (K) & " " & Op'Image (Pg.Code (K).Code)
                                   & Integer'Image (Pg.Code (K).A) & Integer'Image (Pg.Code (K).B)
@@ -6191,6 +6216,9 @@ package body Interpres.VM is
       use Ada.Streams.Stream_IO;
       F : File_Type;
    begin
+      if Isolated then
+         return null;
+      end if;
       Open (F, In_File, Path);
       declare
          N : constant Natural := Natural (Size (F));

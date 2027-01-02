@@ -45,6 +45,9 @@ package Interpres.Zones with SPARK_Mode => Off is
    --  The system's local zone (/etc/localtime), read once.
    function Local return Zone_Access;
 
+   --  From now on Local is UTC and no zone is read.
+   procedure Stay_In_UTC;
+
    --  The zone Name ("Europe/London", "UTC"), read once; null when this
    --  system has no such zone (or the name is not a zone's).
    function Named (Name : String) return Zone_Access;

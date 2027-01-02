@@ -336,6 +336,40 @@ top-level `let`, `const` or `class` of one script is not seen by the next.
   expect, and programs that go too deep or ask for too much. Run it after any
   change to a built-in, with `INTERPRES_GC=3` and `INTERPRES_JIT=stress` too.
 
+### The sandbox (2027-01-02)
+
+`sandbox/` stands alone (no `with` of Interpres, ever): `Sandbox.Run` outside,
+`Sandbox.Inside` for the guest, `Sandbox.Locks` for what is particular to the
+system. `tests/run_sandboxed.adb` makes Interpres the guest. The model is
+OpenBSD's pledge and unveil: assume the engine is broken, and leave it
+nothing to use.
+
+- **Order**: pipes, fork, close everything else, start the program again with
+  no environment; then limits, Landlock, seccomp, and only then is the script
+  read. Any step that fails ends in `Not_Run`. Nothing may come between
+  the locks and the script that could make that untrue.
+- **The system calls left** are in `Deny_Calls`, and again in `Left` in
+  `tests/break_out.adb`. Adding one needs a reason here. Anything done at
+  start (the stack limit, stdout's buffer) is done so as not to need one.
+- **The engine must not ask for more**: `VM.Isolate` turns off files, the
+  zone file, the environment and the JIT. Ada.Calendar reads the zone file,
+  so the clock is asked directly (`Time_Ms`): do not bring it back. A new
+  built-in that makes another call shows as `stopped (forbidden)`.
+- **Memory** is what the process has in use, looked at every 5 ms, so it can
+  go over for a moment. The engine's tables are 3 GB of addresses, so the
+  limit on those (4 GB more) is only the last resort.
+- Linux lets calls 335 and 336 past every seccomp filter; they fail or end
+  the process when made by a program.
+- `Sandbox.Run` ignores SIGPIPE while it runs: for the whole program, which
+  matters to one with threads.
+- **Tests**: `node tests/sandbox.mjs`, as root and as an ordinary user. Each
+  call from 0 to 600 is tried. Planted holes (socket let through, code pages,
+  a file mapped, writes anywhere, limits raised, the 32-bit way in, no
+  Landlock: 8 of them) are all caught.
+- **For a browser**, still to come: a guest that lives as long as the page and
+  talks to the browser (events, the page's tree) through messages that the
+  browser checks; a process for each site; the same locks on other systems.
+
 ### Known gaps
 
 `JSON.stringify` does not escape a lone surrogate. `\p{...}` is not

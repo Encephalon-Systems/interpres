@@ -29,7 +29,7 @@ procedure Collect is
    --  The highest number still in use: the next collection looks no further
    --  than that (and what is given out after it).
    Obj_Top, Str_Top, Shape_Top, Ctx_Top : Natural := 0;
-   Began : constant Ada.Calendar.Time := Ada.Calendar.Clock;
+   Began : constant Long_Float := Time_Ms;
 
    function Word_At is new Ada.Unchecked_Conversion (System.Address, Unsigned_64);
 
@@ -884,8 +884,7 @@ begin
    GC_Count := GC_Count + 1;
    if GC_Log then
       declare
-         use Ada.Calendar;
-         Ms : constant Natural := Natural ((Clock - Began) * 1000.0);
+         Ms : constant Natural := Natural (Long_Float'Max (0.0, Time_Ms - Began));
       begin
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "collection" & GC_Count'Image & ":" & Ms'Image & " ms, left"
                                & Obj_Live'Image & " objects," & Str_Live'Image & " strings,"

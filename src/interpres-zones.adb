@@ -315,8 +315,18 @@ package body Interpres.Zones is
 
    Local_Zone : Zone_Access;
 
+   No_Files : Boolean := False;
+
+   procedure Stay_In_UTC is
+   begin
+      No_Files := True;
+   end Stay_In_UTC;
+
    function Local return Zone_Access is
    begin
+      if No_Files then
+         return null;
+      end if;
       if Local_Zone = null then
          Local_Zone := Load_Zone ("/etc/localtime");
       end if;
@@ -333,7 +343,7 @@ package body Interpres.Zones is
       --  A name is letters, digits, and - + _ /, never a path that climbs out.
       function Plain return Boolean is
       begin
-         if Name'Length = 0 or else Name'Length > 64 or else Name (Name'First) = '/' then
+         if No_Files or else Name'Length = 0 or else Name'Length > 64 or else Name (Name'First) = '/' then
             return False;
          end if;
          for K in Name'Range loop

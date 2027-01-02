@@ -1,5 +1,4 @@
 with Ada.Unchecked_Deallocation;
-with Ada.Calendar;
 with Ada.Real_Time;
 with Ada.Numerics.Long_Elementary_Functions;
 with Ada.Wide_Characters.Handling;
@@ -2159,13 +2158,6 @@ is
       H.Objects (It).Home := Kind;
       R := Obj (It);
    end Make_Iterator_Of;
-
-   function Time_Ms return Long_Float is
-      use Ada.Calendar;
-      Now : constant Time := Clock;
-   begin
-      return Long_Float'Floor (Long_Float (Now - Time_Of (1970, 1, 1, 0.0)) * 1000.0);
-   end Time_Ms;
 
 begin
    R := Undefined_Value;
